@@ -1,0 +1,1 @@
+Instalado con el instalador de Windows. No borres este archivo: indica que los datos viven en ProgramData.
