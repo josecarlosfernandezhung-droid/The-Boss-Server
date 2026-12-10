@@ -228,6 +228,7 @@ function Config-Defecto {
         metodos = $ms; ocultarSinStock = $false
         monedas = (New-Object System.Collections.ArrayList)
         billetesBase = "5000,2000,1000,500,200,100,50,20,10,5,3,1"
+        inicioHecho = $false
     }
 }
 function Normalizar-Billetes([string]$txt) {
@@ -246,6 +247,8 @@ function Cargar-Config {
     if ($l) {
         foreach ($k in @('negocio', 'pieTicket', 'moneda', 'excelRuta')) { $v = Pv $l $k; if ($null -ne $v) { $c[$k] = [string]$v } }
         $v = Pv $l 'ocultarSinStock'; if ($null -ne $v) { $c['ocultarSinStock'] = [bool]$v }
+        # Instalaciones anteriores ya estaban en uso: no se les muestra el asistente de inicio.
+        $v = Pv $l 'inicioHecho'; if ($null -ne $v) { $c['inicioHecho'] = [bool]$v } else { $c['inicioHecho'] = $true }
         $v = Pv $l 'billetesBase'; if ($null -ne $v -and ([string]$v).Trim() -ne "") { $c['billetesBase'] = Normalizar-Billetes ([string]$v) }
         $m = Pv $l 'mapeo'
         if ($m -is [System.Collections.IDictionary]) {
@@ -859,7 +862,8 @@ function Guardar-Aperturas {
     try { DB-Aperturas-Lote $nuevas; foreach ($x in $nuevas) { $global:apGuardadas[[string]$x['id']] = $true } } catch { Write-Host (" Error guardando apertura: " + $_.Exception.Message) }
 }
 function Cargar-Persistencia {
-    try { $ci = DB-Abrir; try { SQL-Exec $ci "CREATE INDEX IF NOT EXISTS idx_act_fecha ON actividad (fecha)"; SQL-Exec $ci "CREATE INDEX IF NOT EXISTS idx_mov_fecha ON movimientos (fecha)" } finally { $ci.Close(); $ci.Dispose() } } catch { Write-Host (" No pude crear indices: " + $_.Exception.Message) }
+    # Las tablas ya crean su indice "idx_fecha"; aqui solo se completa si una tabla antigua no lo tiene (sin duplicarlo).
+    try { $ci = DB-Abrir; try { SQL-Exec $ci "CREATE INDEX IF NOT EXISTS idx_fecha ON actividad (fecha)"; SQL-Exec $ci "CREATE INDEX IF NOT EXISTS idx_fecha ON movimientos (fecha)" } finally { $ci.Close(); $ci.Dispose() } } catch { Write-Host (" No pude crear indices: " + $_.Exception.Message) }
     try { Cargar-Pedidos } catch { Write-Host (" Error cargando pedidos: " + $_.Exception.Message) }
     try { Importar-Actividad-Legacy } catch { Write-Host (" Error importando actividad: " + $_.Exception.Message) }
     try { Cargar-Movimientos } catch { Write-Host (" Error cargando movimientos: " + $_.Exception.Message) }
@@ -1464,7 +1468,7 @@ function Vista-Config {
         monedas = $mon
         billetesBase = [string]$c['billetesBase']
         negocio = [string]$c['negocio']; pieTicket = [string]$c['pieTicket']; moneda = [string]$c['moneda']
-        excelRuta = [string]$c['excelRuta']; ocultarSinStock = [bool]$c['ocultarSinStock']; metodos = $ms
+        excelRuta = [string]$c['excelRuta']; ocultarSinStock = [bool]$c['ocultarSinStock']; inicioHecho = [bool]$c['inicioHecho']; metodos = $ms
         mapeo = @{ sku = [string]$c['mapeo']['sku']; nombre = [string]$c['mapeo']['nombre']; precio = [string]$c['mapeo']['precio']; stock = [string]$c['mapeo']['stock']; grupo = [string]$c['mapeo']['grupo']; medida = [string]$c['mapeo']['medida']; compra = [string]$c['mapeo']['compra'] }
     }
 }
@@ -1673,8 +1677,7 @@ function Cadena-BD([string]$usuario, [string]$clave, [string]$bd) {
 function SQL-Exec($con, [string]$sql) {
     $cmd = $con.CreateCommand()
     $cmd.CommandText = $sql
-    [void]$cmd.ExecuteNonQuery()
-    $cmd.Dispose()
+    try { [void]$cmd.ExecuteNonQuery() } finally { $cmd.Dispose() }
 }
 function SQL-Texto([string]$t) { return $t.Replace("\", "\\").Replace("'", "''") }
 function Nombre-SQL-Ok([string]$n) { return ($n -match '^[A-Za-z0-9_]{1,32}$') }
@@ -2209,10 +2212,17 @@ function Atender($ctx) {
             $minP = R2 (A-Num (Pv $b 'minimo')); if ($minP -lt 0) { $minP = 0.0 }
             $venP = A-Texto (Pv $b 'vence')
             if ($venP -ne "" -and $venP -notmatch '^\d{4}-\d{2}-\d{2}$') { Json $ctx @{ ok = $false; error = "La fecha de vencimiento debe ser AAAA-MM-DD." }; return }
-            $global:overrides[$skuP] = @{ nombre = $nomP; precio = $prP; compra = $comP; grupo = $grpP; medida = $medP; barras = $barP; descripcion = $desP; oculto = $ocuP; minimo = $minP; vence = $venP }
+            $ovNuevo = @{ nombre = $nomP; precio = $prP; compra = $comP; grupo = $grpP; medida = $medP; barras = $barP; descripcion = $desP; oculto = $ocuP; minimo = $minP; vence = $venP }
             if ($null -ne $global:recsProd[$skuP]) {
-                try { $global:recsProd[$skuP]['ov'] = $global:overrides[$skuP]; DB-Guardar-Productos @($skuP) } catch { Json $ctx @{ ok = $false; error = ("No se pudo guardar en la base: " + $_.Exception.Message) }; return }
+                # Primero se guarda en la base; si falla, la memoria queda como estaba.
+                $ovAnterior = $global:recsProd[$skuP]['ov']
+                $global:recsProd[$skuP]['ov'] = $ovNuevo
+                try { DB-Guardar-Productos @($skuP) } catch {
+                    $global:recsProd[$skuP]['ov'] = $ovAnterior
+                    Json $ctx @{ ok = $false; error = ("No se pudo guardar en la base: " + $_.Exception.Message) }; return
+                }
             }
+            $global:overrides[$skuP] = $ovNuevo
             Registrar-Actividad $quien "edito producto" ($skuP + " " + $nomP)
             $prod['nombre'] = $nomP
             $prod['precio'] = $prP
@@ -2321,7 +2331,8 @@ function Atender($ctx) {
         if ($ruta -eq "/api/a/config") {
             if ($verbo -eq "POST") {
                 $b = Leer-Cuerpo $ctx
-                $c = $global:config
+                # Se trabaja sobre una copia: si una validacion falla, la configuracion en memoria no cambia.
+                $c = A-Hash ($global:ser.DeserializeObject((A-Json $global:config)))
                 foreach ($k in @('negocio', 'pieTicket', 'moneda')) { $v = Pv $b $k; if ($null -ne $v) { $c[$k] = ([string]$v).Trim() } }
                 if ([string]$c['moneda'] -eq "") { $c['moneda'] = "CUP" }
                 $v = Pv $b 'billetesBase'; if ($null -ne $v) { $bn = Normalizar-Billetes ([string]$v); if ($bn -ne "") { $c['billetesBase'] = $bn } }
@@ -2365,6 +2376,7 @@ function Atender($ctx) {
                     $c['metodos'] = $nl
                 }
                 $v = Pv $b 'ocultarSinStock'; if ($null -ne $v) { $c['ocultarSinStock'] = [bool]$v }
+                $v = Pv $b 'inicioHecho'; if ($null -ne $v) { $c['inicioHecho'] = [bool]$v }
                 $recargar = $false
                 $v = Pv $b 'excelRuta'; if ($null -ne $v) { $c['excelRuta'] = (([string]$v).Trim()).Trim('"'); $recargar = $true }
                 $m = Pv $b 'mapeo'
@@ -2372,6 +2384,7 @@ function Atender($ctx) {
                     foreach ($k in @('sku', 'nombre', 'precio', 'stock', 'grupo', 'medida', 'compra')) { $x = Pv $m $k; if ($null -ne $x) { $c['mapeo'][$k] = ([string]$x).Trim() } }
                     $recargar = $true
                 }
+                $global:config = $c
                 Guardar-Config
                 if ($recargar) {
                     $global:excelFirma = ""
@@ -2583,6 +2596,52 @@ td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
 #toast{position:fixed;right:20px;bottom:20px;z-index:50}
 #toast div{background:#222;color:#fff;padding:11px 16px;border-radius:10px;margin-top:8px;box-shadow:0 4px 14px rgba(0,0,0,.3)}
 #toast .okk{background:#1a7f4b}#toast .bd{background:#c0392b}
+/* ===== Presentacion moderna (solo estilos; no cambia el comportamiento) ===== */
+:root{--radio:14px;--sombra:0 1px 2px rgba(16,24,40,.06),0 4px 14px rgba(16,24,40,.06);--sombra2:0 10px 30px rgba(16,24,40,.18)}
+html,body{background:var(--bg);-webkit-font-smoothing:antialiased}
+body{background:linear-gradient(180deg,var(--bg) 0%,var(--bg) 100%)}
+#top{background:linear-gradient(120deg,#0f3550 0%,#14425f 60%,#1b5a80 100%);box-shadow:0 2px 10px rgba(10,30,50,.25);height:58px}
+#top .neg{letter-spacing:.2px}
+#top .tab{transition:color .15s,border-color .15s;font-size:14px;letter-spacing:.2px}
+#top .tab:hover{color:#fff}
+#top .out{border-radius:999px;padding:6px 14px;transition:background .15s}
+#top .out:hover{background:rgba(255,255,255,.28)}
+#top .lic{border-radius:999px;font-weight:600}
+main{padding:22px 22px 48px}
+h2{font-size:20px;font-weight:750;letter-spacing:-.2px}
+h3{font-size:15px;font-weight:700;letter-spacing:.1px}
+.card,.tw,.vacio{border-radius:var(--radio);box-shadow:var(--sombra);border:1px solid var(--bd2)}
+.card{transition:box-shadow .2s}
+.card:hover{box-shadow:var(--sombra),0 8px 22px rgba(16,24,40,.08)}
+.kpis{gap:16px}
+.kpis .card{position:relative;overflow:hidden}
+.kpis .card::before{content:"";position:absolute;left:0;top:0;bottom:0;width:4px;background:var(--acc);opacity:.7}
+.kpi.main .card::before{background:var(--gfg)}
+.kpi .l{text-transform:uppercase;letter-spacing:.6px;font-size:11.5px;font-weight:700}
+.kpi .v{font-variant-numeric:tabular-nums;letter-spacing:-.4px}
+button{border-radius:10px;font-weight:600;transition:filter .15s,transform .05s,box-shadow .15s}
+button:hover{filter:brightness(.97);box-shadow:0 1px 2px rgba(0,0,0,.08)}
+button:active:not(:disabled){transform:translateY(1px)}
+button.ok{background:linear-gradient(180deg,#22a062,#1a7f4b);color:#fff;box-shadow:0 2px 6px rgba(26,127,75,.25)}
+button.pri{background:linear-gradient(180deg,#1d5a80,#14425f);color:#fff;box-shadow:0 2px 6px rgba(20,66,95,.25)}
+button.bad{background:linear-gradient(180deg,#d9483b,#c0392b);color:#fff}
+input,select,textarea{border-radius:10px;border:1px solid var(--bd);transition:border-color .15s,box-shadow .15s;outline:none}
+input:focus,select:focus,textarea:focus{border-color:var(--acc);box-shadow:0 0 0 3px rgba(20,66,95,.15)}
+[data-theme=dark] input:focus,[data-theme=dark] select:focus,[data-theme=dark] textarea:focus{box-shadow:0 0 0 3px rgba(124,196,240,.2)}
+th{letter-spacing:.5px;font-weight:700}
+tbody tr:nth-child(even) td{background:color-mix(in srgb,var(--th) 55%,transparent)}
+tbody tr:hover td{background:var(--hov)}
+.tw{overflow:auto}
+td,th{padding:9px 12px}
+.pill{border-radius:999px;padding:3px 11px;letter-spacing:.2px}
+.warn,.errb{border-radius:var(--radio)}
+.bar{gap:10px}
+#toast div{border-radius:12px;font-weight:600;font-size:14px}
+#auth{border-radius:18px;box-shadow:var(--sombra2);border:1px solid var(--bd2)}
+#auth h1{font-weight:800;letter-spacing:-.3px}
+#auth .go{border-radius:12px;font-size:15px}
+.lic{transition:filter .15s}
+@media (max-width:760px){main{padding:14px 12px 40px}.kpis{grid-template-columns:1fr 1fr}.grid{grid-template-columns:1fr}}
 </style></head><body>
 
 <div id="auth" class="hide"></div>
@@ -2595,6 +2654,7 @@ td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
     <button class="tab" data-t="inventario">Inventario</button>
     <button class="tab" data-t="movs">Movimientos</button>
     <button class="tab" data-t="ajustes">Ajustes</button>
+    <button class="tab" data-t="ayuda">Ayuda</button>
     <span class="sp"></span><span class="lic" id="lic" title="Licencia"></span><select class="temasel"></select><span class="usr" id="usr"></span><button class="out" id="logout">Salir</button>
   </div>
   <main>
@@ -2603,6 +2663,7 @@ td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
     <div id="v-inventario" class="hide"></div>
     <div id="v-movs" class="hide"></div>
     <div id="v-ajustes" class="hide"></div>
+    <div id="v-ayuda" class="hide"></div>
   </main>
 </div>
 <input type="file" id="ffile" accept="image/*" class="hide">
@@ -2629,6 +2690,7 @@ td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
     <div class="bar" style="justify-content:flex-end;margin:16px 0 0"><button id="pedit-cancel">Cancelar</button><button class="ok" id="pedit-ok">Guardar</button></div>
   </div>
 </div>
+<div id="wiz" class="hide" style="position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:40;display:flex;align-items:center;justify-content:center;padding:14px;overflow:auto"></div>
 <div id="toast"></div>
 
 <script>
@@ -2751,7 +2813,7 @@ $('#logout').onclick=function(){ api('/api/logout',{}).catch(function(){}); cerr
 function entrar(){
   $('#auth').classList.add('hide'); $('#app').classList.remove('hide');
   $('#usr').textContent=USER; $('#neg').textContent=INFO.negocio||'Caja'; refrescarLic();
-  api('/api/a/config').then(function(j){ CFG=j; MON=j.config.moneda||''; $('#neg').textContent=j.config.negocio||'Caja'; });
+  api('/api/a/config').then(function(j){ CFG=j; MON=j.config.moneda||''; $('#neg').textContent=j.config.negocio||'Caja'; if(CFG.config.inicioHecho===false) asistente(0); });
   mostrar('caja');
   timers.forEach(clearInterval);
   timers=[ setInterval(pollPend,3000), setInterval(function(){ if(tab==='inventario') cargarInv(); if(tab==='resumen' && !VVOPEN) cargarRes(); },10000) ];
@@ -2760,9 +2822,130 @@ Array.prototype.forEach.call(document.querySelectorAll('#top .tab'),function(b){
 function mostrar(t){
   tab=t;
   Array.prototype.forEach.call(document.querySelectorAll('#top .tab'),function(b){ b.classList.toggle('on',b.getAttribute('data-t')===t); });
-  ['caja','resumen','inventario','movs','ajustes'].forEach(function(x){ $('#v-'+x).classList.toggle('hide',x!==t); });
-  if(t==='caja'){ cajaSig=''; pollPend(); } if(t==='resumen') vistaRes(); if(t==='inventario') vistaInv(); if(t==='movs') vistaMovs(); if(t==='ajustes') vistaAjustes();
+  ['caja','resumen','inventario','movs','ajustes','ayuda'].forEach(function(x){ $('#v-'+x).classList.toggle('hide',x!==t); });
+  if(t==='caja'){ cajaSig=''; pollPend(); } if(t==='resumen') vistaRes(); if(t==='inventario') vistaInv(); if(t==='movs') vistaMovs(); if(t==='ajustes') vistaAjustes(); if(t==='ayuda') vistaAyuda();
 }
+
+/* ============ ASISTENTE DE INICIO ============ */
+var WZ={paso:0, vend:[], heads:[], map:null, excel:undefined};
+function asistente(p){
+  if(p!==undefined) WZ.paso=p;
+  var c=CFG.config, m=c.mapeo||{}, n=WZ.paso, pasos=4, h='';
+  var hs=WZ.heads.length?WZ.heads:[m.sku,m.nombre,m.precio,m.stock].filter(Boolean);
+  var mm=WZ.map||{sku:m.sku,nombre:m.nombre,precio:m.precio,stock:m.stock};
+  var ruta=(WZ.excel!==undefined)?WZ.excel:(c.excelRuta||'');
+  h+='<div class="card" style="width:min(640px,96vw);max-height:92vh;overflow:auto">';
+  h+='<div class="muted">Configuración inicial · paso '+(n+1)+' de '+pasos+'</div>';
+  if(n===0){
+    h+='<h2>Bienvenido</h2><p class="muted">En unos minutos el programa queda listo para vender. Todo se puede cambiar después en Ajustes, y el manual está en la pestaña Ayuda.</p>'+
+      '<div class="f"><label>Nombre del negocio</label><input id="wz-neg" value="'+esc(c.negocio)+'"></div>'+
+      '<div class="f"><label>Moneda de los precios</label><input id="wz-mon" value="'+esc(c.moneda)+'" placeholder="CUP" style="max-width:160px"></div>';
+  } else if(n===1){
+    h+='<h2>Catálogo de productos</h2><p class="muted">Elige el Excel con tus productos. Su primera fila debe tener los títulos de las columnas. Si todavía no lo tienes, pulsa Saltar y lo configuras después en Ajustes.</p>'+
+      '<div class="f"><label>Archivo .xlsx</label><div style="display:flex;gap:8px;flex-wrap:wrap"><input id="wz-x" style="flex:1;min-width:200px" value="'+esc(ruta)+'" placeholder="C:\\Catalogo\\catalogo.xlsx"><button id="wz-pick">Elegir…</button></div></div>'+
+      '<div style="margin:8px 0"><button id="wz-leer">Leer columnas</button></div>'+
+      '<div class="f"><label>Columna código / SKU</label><select id="wz-s">'+opts(mm.sku,hs)+'</select></div>'+
+      '<div class="f"><label>Columna nombre</label><select id="wz-n">'+opts(mm.nombre,hs)+'</select></div>'+
+      '<div class="f"><label>Columna precio</label><select id="wz-p">'+opts(mm.precio,hs)+'</select></div>'+
+      '<div class="f"><label>Columna stock (opcional)</label><select id="wz-k">'+opts(mm.stock,hs)+'</select></div>';
+  } else if(n===2){
+    h+='<h2>Vendedores</h2><p class="muted">Cada vendedor entra desde su teléfono con su nombre y un PIN de 4 a 8 números. Puedes agregarlos ahora o después.</p>'+
+      '<div class="bar"><input id="wz-vn" placeholder="Nombre"><input id="wz-vp" placeholder="PIN" inputmode="numeric"><button class="ok" id="wz-vadd">Agregar</button></div>'+
+      '<div class="muted" style="margin-top:8px">Agregados en este paso: '+(WZ.vend.length?WZ.vend.map(function(x){return esc(x);}).join(', '):'ninguno')+'</div>';
+  } else {
+    h+='<h2>Listo</h2><p class="muted">La configuración básica está lista. Desde los teléfonos de los vendedores abre:</p>'+
+      '<div style="margin:6px 0">'+(INFO.urls&&INFO.urls.length?INFO.urls.map(function(u){return '<div><b>'+esc(u)+'</b></div>';}).join(''):'<div class="muted">(no se detectó la IP de la PC)</div>')+'</div>'+
+      '<p class="muted">Los pasos para usar cada función están en la pestaña Ayuda.</p>';
+  }
+  h+='<div class="bar" style="justify-content:space-between;margin-top:18px"><div>'+(n>0?'<button id="wz-atras">Atrás</button>':'')+'</div>'+
+     '<div style="display:flex;gap:8px"><button id="wz-saltar">Saltar y terminar</button>'+
+     (n<pasos-1?'<button class="pri" id="wz-sig">Siguiente</button>':'<button class="ok" id="wz-fin">Terminar</button>')+'</div></div>';
+  h+='</div>';
+  $('#wiz').innerHTML=h;
+  $('#wiz').classList.remove('hide');
+}
+function wzGuardar(body,cb){
+  api('/api/a/config',body).then(function(j){
+    if(!j.ok){ toast(j.error||'No se pudo guardar','bd'); return; }
+    CFG=j; MON=j.config.moneda||'';
+    if(j.info&&j.info.error) toast('Guardado, pero el Excel dio error: '+j.info.error,'bd');
+    cb(j);
+  }).catch(function(e){ toast(e.message,'bd'); });
+}
+$('#wiz').addEventListener('click',function(e){
+  var b=e.target.closest('button'); if(!b) return;
+  if(b.id==='wz-atras'){ asistente(WZ.paso-1); return; }
+  if(b.id==='wz-sig'){
+    if(WZ.paso===0){
+      var neg=$('#wz-neg').value.trim(), mon=$('#wz-mon').value.trim()||'CUP';
+      wzGuardar({negocio:neg||'MI NEGOCIO',moneda:mon},function(){ asistente(1); });
+    } else if(WZ.paso===1){
+      var ruta=$('#wz-x').value.trim();
+      if(!ruta){ asistente(2); return; }
+      WZ.excel=ruta;
+      wzGuardar({excelRuta:ruta,mapeo:{sku:$('#wz-s').value,nombre:$('#wz-n').value,precio:$('#wz-p').value,stock:$('#wz-k').value,grupo:'',medida:'',compra:''}},function(j){
+        if(!j.info.cargado){ toast('Revisa que las columnas estén bien elegidas','bd'); return; }
+        toast('Excel cargado: '+j.info.cantidad+' productos','okk');
+        asistente(2);
+      });
+    } else { asistente(WZ.paso+1); }
+    return;
+  }
+  if(b.id==='wz-pick'){
+    toast('Elige el archivo en la ventana que se abrió en la PC','okk');
+    api('/api/a/elegir-excel',{}).then(function(j){ if(j.ok){ WZ.excel=j.ruta; $('#wz-x').value=j.ruta; } else toast(j.error||'No se eligió archivo','bd'); }).catch(function(er){ toast(er.message,'bd'); });
+    return;
+  }
+  if(b.id==='wz-leer'){
+    WZ.excel=$('#wz-x').value.trim();
+    WZ.map={sku:$('#wz-s').value,nombre:$('#wz-n').value,precio:$('#wz-p').value,stock:$('#wz-k').value};
+    api('/api/a/excel/encabezados',{ruta:WZ.excel}).then(function(j){
+      if(!j.ok){ toast(j.error||'No se pudo leer','bd'); return; }
+      WZ.heads=j.encabezados; asistente();
+    }).catch(function(er){ toast(er.message,'bd'); });
+    return;
+  }
+  if(b.id==='wz-vadd'){
+    var nv=$('#wz-vn').value.trim(), pv=$('#wz-vp').value.trim();
+    api('/api/a/vendedor',{op:'add',nombre:nv,pin:pv}).then(function(j){
+      if(!j.ok){ toast(j.error||'No se pudo agregar','bd'); return; }
+      WZ.vend.push(nv); toast('Vendedor agregado','okk'); asistente();
+    }).catch(function(er){ toast(er.message,'bd'); });
+    return;
+  }
+  if(b.id==='wz-saltar' || b.id==='wz-fin'){
+    var fin=(b.id==='wz-fin');
+    api('/api/a/config',{inicioHecho:true}).then(function(j){
+      if(!j.ok){ toast(j.error||'Error','bd'); return; }
+      CFG=j; MON=j.config.moneda||''; $('#neg').textContent=j.config.negocio||'Caja';
+      $('#wiz').classList.add('hide'); WZ={paso:0,vend:[],heads:[],map:null,excel:undefined};
+      if(fin) toast('Listo. Ya puedes empezar','okk');
+      mostrar('caja');
+    }).catch(function(er){ toast(er.message,'bd'); });
+    return;
+  }
+});
+
+/* ============ AYUDA ============ */
+var AYUDA=[
+  ['Primera vez','<ol><li>Al abrir el panel por primera vez aparece el <b>asistente de inicio</b>: pone el nombre del negocio, la moneda, el Excel del catálogo y los vendedores.</li><li>Puedes saltarlo y configurar todo en <b>Ajustes</b>.</li><li>Para volver a verlo, usa el botón <b>Ver asistente de inicio</b> al final de esta página.</li></ol>'],
+  ['Caja (Administradora)','<ul><li>Los pedidos de los vendedores llegan en tiempo real y suena un aviso.</li><li><b>Aprobar y despachar</b> confirma el pedido y descuenta el stock.</li><li><b>Rechazar</b> pide un motivo y no descuenta nada.</li><li><b>Editar</b> cambia cantidades o productos de un pedido que todavía está pendiente.</li><li><b>Armar pedido</b> crea una venta directa desde la PC. Escribe el código o el nombre del producto, y la cantidad después (por ejemplo <b>1234 3</b>), y pulsa Enter.</li><li><b>Ticket</b> reimprime el ticket de un pedido reciente.</li><li><b>Cerrar el día</b> guarda el cierre con el total vendido.</li></ul>'],
+  ['Resumen','<ul><li>Elige el período de fechas para ver ventas, totales y métodos de pago.</li><li><b>Ver</b> en cada vendedor muestra sus ventas del período.</li><li>La tabla de <b>cierres de turno</b> muestra el efectivo contado, los billetes y la diferencia de cada vendedor. Pulsa un cierre para ver el detalle.</li><li>Las <b>alertas</b> avisan de productos con stock bajo o próximos a vencer.</li><li>Puedes descargar el resultado en Excel.</li></ul>'],
+  ['Inventario','<ul><li>Busca un producto por nombre, código o código de barras.</li><li><b>Editar</b> cambia nombre, precio de venta, precio de compra, grupo, stock mínimo, fecha de vencimiento, descripción, si es visible para los vendedores y la foto.</li><li><b>Entrada / merma</b> suma mercancía que llegó o resta la que se dañó o perdió. Cada movimiento queda registrado.</li><li><b>Descargar Excel con stock actual</b> genera la lista completa para tu control.</li></ul>'],
+  ['Movimientos','<ul><li>Muestra las entradas y las mermas por período, con sus totales.</li><li>Puedes filtrar por tipo para ver solo entradas o solo mermas.</li></ul>'],
+  ['Ajustes','<ul><li><b>Excel del catálogo:</b> pulsa Elegir archivo, después Leer columnas, elige qué columna es cada cosa y pulsa Guardar y cargar Excel.</li><li><b>Monedas y métodos de pago:</b> define las monedas extra con su valor frente a la moneda base, los métodos de pago con su recargo y en qué moneda se cobran.</li><li><b>Vendedores:</b> agrega vendedores con su PIN, activa o desactiva cuentas, cambia PIN y permisos (ver costos, descuentos).</li><li><b>Usuarios de esta PC:</b> las personas que entran al panel. No puedes borrar tu propio usuario.</li><li><b>Base de datos (MariaDB):</b> sección opcional para guardar los datos en la base de datos.</li><li><b>Licencia:</b> aquí se pega la licencia para dejar de ver el aviso de prueba.</li></ul>'],
+  ['Vendedor (en el teléfono)','<ul><li>Entra con la dirección que aparece en Ajustes › Vendedores y tu PIN.</li><li>Primero abre tu turno indicando el efectivo con el que empiezas.</li><li>Para vender, escribe el código o el nombre del producto, y después la cantidad (por ejemplo <b>1234 3</b>). Luego pulsa Enviar pedido.</li><li>Los pedidos pendientes se pueden anular mientras la caja no los haya atendido.</li><li>Para terminar, cierra tu turno contando los billetes. El resultado queda en el Resumen de la administradora.</li></ul>'],
+  ['Licencia y prueba','<ul><li>El programa funciona gratis durante la prueba de 7 días desde la primera vez que se abre.</li><li>Para activarlo de forma permanente, envía el <b>código de esta PC</b> (que aparece en la pantalla de licencia) a quien te vendió el programa, y pega la licencia que te devuelvan en Ajustes.</li></ul>']
+];
+function vistaAyuda(){
+  var h='<h2>Ayuda</h2><div class="muted" style="margin-bottom:12px">Pasos para hacer cada cosa en el programa.</div><div class="grid">';
+  AYUDA.forEach(function(x){ h+='<div class="card"><h3 style="margin-top:0">'+esc(x[0])+'</h3>'+x[1]+'</div>'; });
+  h+='</div><div style="margin-top:16px"><button class="pri" data-wiz="1">Ver asistente de inicio</button></div>';
+  $('#v-ayuda').innerHTML=h;
+}
+$('#v-ayuda').addEventListener('click',function(e){
+  if(e.target.closest('[data-wiz]')) asistente(0);
+});
 
 /* ============ CAJA ============ */
 var PEND=[], REC=[], CIE=[], cajaSig='';
@@ -4734,7 +4917,7 @@ try {
 
 Write-Host "=================================================="
 Write-Host " Servidor de Pedidos (version simple) - puerto $($global:puerto)"
-Write-Host " Compilacion: serializador propio (v3)"
+Write-Host " Version 43 (serializador propio)"
 Write-Host "=================================================="
 foreach ($i in $global:ips) { Write-Host " Vendedores -> http://$($i):$($global:puerto)/vendedor" }
 Write-Host " Panel en esta PC -> http://localhost:$($global:puerto)/"
