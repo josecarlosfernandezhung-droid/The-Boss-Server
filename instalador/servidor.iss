@@ -44,6 +44,7 @@ Source: "..\servidor\servidor_pedidos.ps1"; DestDir: "{app}"; Flags: ignoreversi
 Source: "..\servidor\iniciar.bat"; DestDir: "{app}"; Flags: ignoreversion
 Source: "modo-instalado.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "servidor.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\servidor\conector\*.dll"; DestDir: "{commonappdata}\ServidorPedidos\conector"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Servidor de Pedidos"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\servidor_pedidos.ps1"""; WorkingDir: "{app}"; IconFilename: "{app}\servidor.ico"
@@ -51,13 +52,14 @@ Name: "{autodesktop}\Servidor de Pedidos"; Filename: "{sys}\WindowsPowerShell\v1
 Name: "{commonstartup}\Servidor de Pedidos"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\servidor_pedidos.ps1"""; WorkingDir: "{app}"; IconFilename: "{app}\servidor.ico"; Tasks: autostart
 
 [Run]
+; El conector de MariaDB (DLL) viene incluido en el instalador; no hace falta internet
 ; Permisos de red: asi el servidor corre sin pedir administrador y los telefonos pueden conectarse
-Filename: "{sys}\netsh.exe"; Parameters: "http delete urlacl url=http://+:8080/"; Flags: runhidden; StatusMsg: "Configurando la red..."
-Filename: "{sys}\netsh.exe"; Parameters: "http add urlacl url=http://+:8080/ sddl=D:(A;;GX;;;WD)"; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "http delete urlacl url=http://+:8081/"; Flags: runhidden; StatusMsg: "Configurando la red..."
+Filename: "{sys}\netsh.exe"; Parameters: "http add urlacl url=http://+:8081/ sddl=D:(A;;GX;;;WD)"; Flags: runhidden
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Servidor de Pedidos"""; Flags: runhidden
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Servidor de Pedidos"" dir=in action=allow protocol=TCP localport=8080 profile=any"; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Servidor de Pedidos"" dir=in action=allow protocol=TCP localport=8081 profile=any"; Flags: runhidden
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\servidor_pedidos.ps1"""; WorkingDir: "{app}"; Description: "Abrir el Servidor de Pedidos ahora"; Flags: postinstall nowait skipifsilent
 
 [UninstallRun]
-Filename: "{sys}\netsh.exe"; Parameters: "http delete urlacl url=http://+:8080/"; Flags: runhidden; RunOnceId: "QuitarUrlAcl"
+Filename: "{sys}\netsh.exe"; Parameters: "http delete urlacl url=http://+:8081/"; Flags: runhidden; RunOnceId: "QuitarUrlAcl"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Servidor de Pedidos"""; Flags: runhidden; RunOnceId: "QuitarFirewall"

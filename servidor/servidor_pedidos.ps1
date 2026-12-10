@@ -9,8 +9,8 @@
    3) El stock sale de TU Excel y se va descontando con cada venta.
 
  Direcciones:
-   Panel (PC)   : http://localhost:8080/            (pide usuario y clave)
-   Vendedores   : http://<IP-de-esta-PC>:8080/vendedor
+   Panel (PC)   : http://localhost:8081/            (pide usuario y clave)
+   Vendedores   : http://<IP-de-esta-PC>:8081/vendedor
 
  Excel: se elige UNA vez en Ajustes (ruta + columnas SKU, Nombre,
  Precio y Stock). El servidor lo vigila: si cambias algo en el Excel
@@ -26,7 +26,7 @@
 ====================================================================
 #>
 
-$global:puerto = 8080
+$global:puerto = 8081
 
 # ------------------------------------------------------------------
 # Carpetas
@@ -192,6 +192,7 @@ $global:cierresFile = Join-Path $global:datosDir "cierres.json"
 $global:fotosFile = Join-Path $global:datosDir "fotos.json"
 $global:productosFile = Join-Path $global:datosDir "productos.json"
 $global:cierresVendFile = Join-Path $global:datosDir "cierres-vendedor.json"
+$global:aperturasFile = Join-Path $global:datosDir "aperturas-turno.json"
 $global:overrides = @{}               # sku -> @{ nombre; precio } (editado desde el panel)
 $global:cierresVend = New-Object System.Collections.ArrayList   # cierres de turno por vendedor
 
@@ -310,7 +311,11 @@ function Cargar-Lista([string]$ruta, $destino) {
 }
 function Guardar-Vendedores { Guardar-Json $global:vendFile @{ lista = $global:vendedores } }
 function Guardar-Usuarios { Guardar-Json $global:usuFile @{ lista = $global:usuarios } }
-function Guardar-Stock { Guardar-Json $global:stkFile @{ est = $global:stockEst } }
+function Guardar-Stock {
+    if ($global:stockSucio.Count -eq 0) { return }
+    $lista = @($global:stockSucio.Keys)
+    try { DB-Guardar-Productos $lista; $global:stockSucio = @{} } catch { Write-Host (" Error guardando stock en la base: " + $_.Exception.Message) }
+}
 function Guardar-Sesiones { try { Guardar-Json $global:sesFile @{ tokens = $global:sesiones } } catch {} }
 
 function Cargar-Stock {
@@ -360,6 +365,14 @@ function Col-Letra([int]$i) {
     $i = $i + 1
     while ($i -gt 0) { $m = ($i - 1) % 26; $s = ([string][char](65 + $m)) + $s; $i = [int][math]::Floor(($i - 1) / 26) }
     return $s
+}
+function Elegir-Excel {
+    # Abre la ventana de Windows para elegir el .xlsx (corre en un proceso STA aparte)
+    $script = 'Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = "Excel (*.xlsx)|*.xlsx"; $d.Title = "Elegir el Excel de productos"; $d.CheckFileExists = $true; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.FileName) }'
+    try {
+        $out = & powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -Command $script 2>$null
+        return ([string]($out -join "")).Trim()
+    } catch { return "" }
 }
 function Leer-Excel([string]$ruta) {
     if (-not (Test-Path -LiteralPath $ruta)) { throw "No se encontro el archivo: $ruta" }
@@ -453,10 +466,101 @@ function Buscar-Columna($enc, [string]$nombre) {
 # ------------------------------------------------------------------
 # Catalogo + stock
 # ------------------------------------------------------------------
+# ------------------------------------------------------------------
+# Catalogo: la fuente de verdad es la tabla productos de MariaDB.
+# Cada fila (sku) guarda: b = datos del Excel, ov = ediciones del panel, e = stock.
+# El Excel solo se importa (al guardar Ajustes, o la primera vez).
+# Las lecturas siguen en memoria; cada cambio se escribe en la base.
+# ------------------------------------------------------------------
+$global:recsProd = @{}
+$global:stockSucio = @{}
+function DB-Abrir {
+    if ($null -eq $global:dbCfg) { throw "La base de datos no esta configurada (Ajustes)." }
+    Cargar-Conector
+    $c = New-Object MySqlConnector.MySqlConnection (Cadena-BD ([string]$global:dbCfg['usuario']) ([string]$global:dbCfg['clave']) ([string]$global:dbCfg['bd']))
+    $c.Open()
+    return $c
+}
+function DB-Guardar-Productos($lista) {
+    if ($null -eq $lista -or @($lista).Count -eq 0) { return }
+    $c = DB-Abrir
+    try {
+        $tr = $c.BeginTransaction()
+        $cmd = $c.CreateCommand()
+        $cmd.Transaction = $tr
+        $cmd.CommandText = "INSERT INTO productos (sku, datos) VALUES (@s, @d) ON DUPLICATE KEY UPDATE datos = @d"
+        [void]$cmd.Parameters.Add("@s", [MySqlConnector.MySqlDbType]::VarChar, 64)
+        [void]$cmd.Parameters.Add("@d", [MySqlConnector.MySqlDbType]::LongText)
+        foreach ($sku in @($lista)) {
+            $cmd.Parameters["@s"].Value = [string]$sku
+            $cmd.Parameters["@d"].Value = (A-Json $global:recsProd[[string]$sku])
+            [void]$cmd.ExecuteNonQuery()
+        }
+        $tr.Commit()
+        $cmd.Dispose()
+        $tr.Dispose()
+    } finally { $c.Close(); $c.Dispose() }
+}
+function DB-Cargar-Productos {
+    $recs = @{}
+    $c = DB-Abrir
+    try {
+        $cmd = $c.CreateCommand()
+        $cmd.CommandText = "SELECT sku, datos FROM productos"
+        $rd = $cmd.ExecuteReader()
+        while ($rd.Read()) {
+            $sku = [string]$rd.GetString(0)
+            $r = A-Hash ($global:ser.DeserializeObject([string]$rd.GetString(1)))
+            if ($null -ne $r) { $recs[$sku] = $r }
+        }
+        $rd.Close()
+        $cmd.Dispose()
+    } finally { $c.Close(); $c.Dispose() }
+    return $recs
+}
+function Armar-Catalogo {
+    $lista = New-Object System.Collections.ArrayList
+    $idx = @{}
+    $global:overrides = @{}
+    $global:stockEst = @{}
+    $hayStock = $false
+    $ordenados = @($global:recsProd.Keys | Where-Object { $null -ne $global:recsProd[$_]['b'] } | Sort-Object { [int](A-Num $global:recsProd[$_]['b']['ord']) })
+    foreach ($sku in $ordenados) {
+        $rec = $global:recsProd[$sku]
+        $b = $rec['b']
+        $p = @{ sku = [string]$sku; nombre = [string]$b['nombre']; precio = (R2 (A-Num $b['precio'])); grupo = [string]$b['grupo']; medida = [string]$b['medida']; compra = (R2 (A-Num $b['compra'])); barras = ""; descripcion = ""; oculto = $false; minimo = 0.0; vence = ""; stock = $null }
+        $ov = $rec['ov']
+        if ($null -ne $ov) {
+            if (([string]$ov['nombre']).Trim() -ne "") { $p['nombre'] = ([string]$ov['nombre']).Trim() }
+            if ($null -ne $ov['precio']) { $p['precio'] = R2 (A-Num $ov['precio']) }
+            if ($null -ne $ov['grupo']) { $p['grupo'] = [string]$ov['grupo'] }
+            if ($null -ne $ov['medida']) { $p['medida'] = [string]$ov['medida'] }
+            if ($null -ne $ov['compra']) { $p['compra'] = R2 (A-Num $ov['compra']) }
+            if ($null -ne $ov['barras']) { $p['barras'] = [string]$ov['barras'] }
+            if ($null -ne $ov['descripcion']) { $p['descripcion'] = [string]$ov['descripcion'] }
+            if ($null -ne $ov['oculto']) { $p['oculto'] = ([string]$ov['oculto'] -eq "1") }
+            if ($null -ne $ov['minimo']) { $p['minimo'] = R2 (A-Num $ov['minimo']) }
+            if ($null -ne $ov['vence']) { $p['vence'] = [string]$ov['vence'] }
+            $global:overrides[[string]$sku] = $ov
+        }
+        if ([bool]$b['conStock']) {
+            $hayStock = $true
+            $e = $rec['e']
+            if ($null -ne $e) { $global:stockEst[[string]$sku] = $e; $p['stock'] = Stock-De $e }
+        }
+        $idx[[string]$sku] = $p
+        [void]$lista.Add($p)
+    }
+    $global:catalogo = $lista
+    $global:catIdx = $idx
+    $global:catInfo = @{ cargado = $true; error = ""; hora = (Get-Date).ToString("HH:mm:ss", $global:ci); cantidad = $lista.Count; archivo = [string]$global:config['excelRuta']; conStock = $hayStock }
+    $global:verCat++
+    return $global:catInfo
+}
+# Importa el Excel a la base (solo lo que dice el Excel; ediciones y stock se conservan)
 function Cargar-Catalogo {
     $cfg = $global:config
     $m = $cfg['mapeo']
-    $info = @{ cargado = $false; error = ""; hora = ""; cantidad = 0; archivo = [string]$cfg['excelRuta']; conStock = $false }
     try {
         if ([string]::IsNullOrWhiteSpace([string]$cfg['excelRuta'])) { throw "Falta elegir el archivo Excel (Ajustes)." }
         if ([string]::IsNullOrWhiteSpace([string]$m['sku']) -or [string]::IsNullOrWhiteSpace([string]$m['nombre']) -or [string]::IsNullOrWhiteSpace([string]$m['precio'])) {
@@ -476,65 +580,65 @@ function Cargar-Catalogo {
         if ($iSku -lt 0) { throw "No encuentro la columna '$($m['sku'])' en la primera fila del Excel." }
         if ($iNom -lt 0) { throw "No encuentro la columna '$($m['nombre'])' en la primera fila del Excel." }
         if ($iPre -lt 0) { throw "No encuentro la columna '$($m['precio'])' en la primera fila del Excel." }
-        $lista = New-Object System.Collections.ArrayList
-        $idx = @{}
-        $cambioStock = $false
+        $cambiados = New-Object System.Collections.ArrayList
+        $vistos = @{}
         for ($r = 1; $r -lt $filas.Count; $r++) {
             $f = $filas[$r]
             $sku = (Celda $f $iSku).Trim()
             if ($sku -eq "") { continue }
-            if ($idx.ContainsKey($sku)) { continue }
+            if ($vistos.ContainsKey($sku)) { continue }
+            $vistos[$sku] = $true
             $nombre = (Celda $f $iNom).Trim()
             if ($nombre -eq "") { $nombre = $sku }
             $precioX = R2 (A-Num (Celda $f $iPre))
             $grupoX = ""; if ($iGrp -ge 0) { $grupoX = (Celda $f $iGrp).Trim() }
             $medidaX = ""; if ($iMed -ge 0) { $medidaX = (Celda $f $iMed).Trim() }
             $compraX = 0.0; if ($iCom -ge 0) { $compraX = R2 (A-Num (Celda $f $iCom)) }
-            $barrasX = ""; $descX = ""; $ocultoX = $false; $minX = 0.0; $venceX = ""
-            # Ediciones hechas desde el panel pisan lo que diga el Excel
-            $ov = $global:overrides[$sku]
-            if ($null -ne $ov) {
-                if (([string]$ov['nombre']).Trim() -ne "") { $nombre = ([string]$ov['nombre']).Trim() }
-                if ($null -ne $ov['precio']) { $precioX = R2 (A-Num $ov['precio']) }
-                if ($null -ne $ov['grupo']) { $grupoX = [string]$ov['grupo'] }
-                if ($null -ne $ov['medida']) { $medidaX = [string]$ov['medida'] }
-                if ($null -ne $ov['compra']) { $compraX = R2 (A-Num $ov['compra']) }
-                if ($null -ne $ov['barras']) { $barrasX = [string]$ov['barras'] }
-                if ($null -ne $ov['descripcion']) { $descX = [string]$ov['descripcion'] }
-                if ($null -ne $ov['oculto']) { $ocultoX = ([string]$ov['oculto'] -eq "1") }
-                if ($null -ne $ov['minimo']) { $minX = R2 (A-Num $ov['minimo']) }
-                if ($null -ne $ov['vence']) { $venceX = [string]$ov['vence'] }
+            $q = 0.0; if ($iStk -ge 0) { $q = A-Num (Celda $f $iStk) }
+            $rec = $global:recsProd[$sku]
+            if ($null -eq $rec) {
+                $rec = @{ b = $null; ov = $global:overrides[$sku]; e = $global:stockEst[$sku] }
+                $global:recsProd[$sku] = $rec
             }
-            $p = @{ sku = $sku; nombre = $nombre; precio = $precioX; grupo = $grupoX; medida = $medidaX; compra = $compraX; barras = $barrasX; descripcion = $descX; oculto = $ocultoX; minimo = $minX; vence = $venceX; stock = $null }
+            $rec['b'] = @{ nombre = $nombre; precio = $precioX; grupo = $grupoX; medida = $medidaX; compra = $compraX; conStock = ($iStk -ge 0); ord = $r }
             if ($iStk -ge 0) {
-                $q = A-Num (Celda $f $iStk)
-                $e = $global:stockEst[$sku]
+                $e = $rec['e']
                 if ($null -eq $e) {
                     $e = @{ ex = $q; base = $q; vend = 0.0; aj = 0.0 }
-                    $global:stockEst[$sku] = $e
-                    $cambioStock = $true
+                    $rec['e'] = $e
                 } elseif ([double]$e['ex'] -ne $q) {
                     $e['ex'] = $q; $e['base'] = $q; $e['vend'] = 0.0; $e['aj'] = 0.0
-                    $cambioStock = $true
                 }
-                $p['stock'] = Stock-De $e
             }
-            $idx[$sku] = $p
-            [void]$lista.Add($p)
+            [void]$cambiados.Add($sku)
         }
-        $global:catalogo = $lista
-        $global:catIdx = $idx
-        if ($cambioStock) { Guardar-Stock }
-        $info['cargado'] = $true
-        $info['cantidad'] = $lista.Count
-        $info['conStock'] = ($iStk -ge 0)
-        $info['hora'] = (Get-Date).ToString("HH:mm:ss", $global:ci)
+        # Productos que ya no estan en el Excel dejan de mostrarse (no se borran)
+        foreach ($sku in @($global:recsProd.Keys)) {
+            if (-not $vistos.ContainsKey([string]$sku) -and $null -ne $global:recsProd[$sku]['b']) {
+                $global:recsProd[$sku]['b'] = $null
+                [void]$cambiados.Add([string]$sku)
+            }
+        }
+        DB-Guardar-Productos @($cambiados)
+        $global:stockSucio = @{}
+        return (Armar-Catalogo)
     } catch {
-        $info['error'] = [string]$_.Exception.Message
+        $global:catInfo = @{ cargado = $false; error = [string]$_.Exception.Message; hora = ""; cantidad = 0; archivo = [string]$cfg['excelRuta']; conStock = $false }
+        $global:verCat++
+        return $global:catInfo
     }
-    $global:catInfo = $info
-    $global:verCat++
-    return $info
+}
+# Arranque: lee el catalogo de la base. Si la tabla esta vacia y hay Excel, lo importa una vez.
+function Cargar-Catalogo-BD {
+    try {
+        $global:recsProd = DB-Cargar-Productos
+        if ($global:recsProd.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace([string]$global:config['excelRuta'])) { return (Cargar-Catalogo) }
+        return (Armar-Catalogo)
+    } catch {
+        $global:catInfo = @{ cargado = $false; error = [string]$_.Exception.Message; hora = ""; cantidad = 0; archivo = [string]$global:config['excelRuta']; conStock = $false }
+        $global:verCat++
+        return $global:catInfo
+    }
 }
 function Stock-De($e) { return [math]::Round([double]$e['base'] - [double]$e['vend'] + [double]$e['aj'], 4) }
 function Mover-Stock([string]$sku, [double]$cant) {
@@ -543,6 +647,7 @@ function Mover-Stock([string]$sku, [double]$cant) {
     $nv = [double]$e['vend'] + $cant
     if ($nv -lt 0) { $nv = 0.0 }
     $e['vend'] = $nv
+    $global:stockSucio[$sku] = $true
     $p = $global:catIdx[$sku]
     if ($null -ne $p -and $null -ne $p['stock']) { $p['stock'] = Stock-De $e }
 }
@@ -589,29 +694,182 @@ function Indexar-Pedido($p) {
     if ([string]$p['estado'] -eq "pendiente") { $global:pendientes[$id] = $p } else { $global:pendientes.Remove($id) }
     if ($id -gt $global:ultimoId) { $global:ultimoId = $id }
 }
-function Guardar-LineaPedido($p) {
-    $mes = ([string]$p['dia']).Substring(0, 7)
-    $ruta = Join-Path $global:pedidosDir ($mes + ".jsonl")
-    [System.IO.File]::AppendAllText($ruta, ((A-Json $p) + "`n"), $global:utf8)
+# ------------------------------------------------------------------
+# Persistencia en MariaDB: pedidos, movimientos, aperturas, cierres por vendedor y actividad.
+# Si una tabla esta vacia y todavia hay archivos antiguos, se importan una sola vez.
+# ------------------------------------------------------------------
+$global:apGuardadas = @{}
+$global:cvGuardadas = @{}
+function Recortar19($v) { $t = [string]$v; if ($t.Length -gt 19) { return $t.Substring(0, 19) }; return $t }
+function DB-Leer-Datos([string]$sql) {
+    $out = New-Object System.Collections.ArrayList
+    $c = DB-Abrir
+    try {
+        $cmd = $c.CreateCommand()
+        $cmd.CommandText = $sql
+        $rd = $cmd.ExecuteReader()
+        while ($rd.Read()) { [void]$out.Add([string]$rd.GetString(0)) }
+        $rd.Close()
+        $cmd.Dispose()
+    } finally { $c.Close(); $c.Dispose() }
+    return ,$out
 }
-function Cargar-Pedidos {
-    $global:pedidos = @{}; $global:porDia = @{}; $global:porCid = @{}; $global:pendientes = @{}; $global:vendTotal = @{}; $global:ultimoId = 0
-    $archivos = @(Get-ChildItem -LiteralPath $global:pedidosDir -Filter "*.jsonl" -ErrorAction SilentlyContinue | Sort-Object Name)
-    $ult = @{}
-    foreach ($a in $archivos) {
+function DB-Leer-Hashes([string]$sql) {
+    $out = New-Object System.Collections.ArrayList
+    try {
+        foreach ($t in (DB-Leer-Datos $sql)) {
+            try { [void]$out.Add((A-Hash ($global:ser.DeserializeObject($t)))) } catch {}
+        }
+    } catch { Write-Host (" Error leyendo la base: " + $_.Exception.Message) }
+    return ,$out
+}
+# Ejecuta el mismo INSERT para cada fila dentro de una sola transaccion
+function DB-Lote([string]$sql, $filas) {
+    $lista = @($filas)
+    if ($lista.Count -eq 0) { return }
+    $c = DB-Abrir
+    try {
+        $tr = $c.BeginTransaction()
+        $cmd = $c.CreateCommand()
+        $cmd.Transaction = $tr
+        $cmd.CommandText = $sql
+        foreach ($f in $lista) {
+            $cmd.Parameters.Clear()
+            foreach ($k in $f.Keys) { [void]$cmd.Parameters.AddWithValue($k, [string]$f[$k]) }
+            [void]$cmd.ExecuteNonQuery()
+        }
+        $tr.Commit()
+        $cmd.Dispose()
+        $tr.Dispose()
+    } finally { $c.Close(); $c.Dispose() }
+}
+function DB-Pedidos-Lote($lista) {
+    $filas = @()
+    foreach ($p in @($lista)) {
+        $filas += ,@{ '@id' = [string][int](A-Num $p['id']); '@cid' = [string]$p['cid']; '@dia' = [string]$p['dia']; '@vid' = [string]$p['vendedorId']; '@est' = [string]$p['estado']; '@d' = (A-Json $p) }
+    }
+    DB-Lote "INSERT INTO pedidos (id, cid, dia, vendedor_id, estado, datos) VALUES (@id, @cid, @dia, @vid, @est, @d) ON DUPLICATE KEY UPDATE cid = @cid, dia = @dia, vendedor_id = @vid, estado = @est, datos = @d" $filas
+}
+function DB-Aperturas-Lote($lista) {
+    $filas = @()
+    foreach ($a in @($lista)) { $filas += ,@{ '@id' = [string]$a['id']; '@vid' = [string]$a['vendedorId']; '@h' = (Recortar19 $a['hora']); '@d' = (A-Json $a) } }
+    DB-Lote "INSERT INTO aperturas (id, vendedor_id, hora, datos) VALUES (@id, @vid, @h, @d) ON DUPLICATE KEY UPDATE vendedor_id = @vid, hora = @h, datos = @d" $filas
+}
+function DB-CierresVend-Lote($lista) {
+    $filas = @()
+    foreach ($a in @($lista)) { $filas += ,@{ '@id' = [string]$a['id']; '@vid' = [string]$a['vendedorId']; '@h' = (Recortar19 $a['hora']); '@d' = (A-Json $a) } }
+    DB-Lote "INSERT INTO cierres_vendedor (id, vendedor_id, hora, datos) VALUES (@id, @vid, @h, @d) ON DUPLICATE KEY UPDATE vendedor_id = @vid, hora = @h, datos = @d" $filas
+}
+# Movimientos y actividad solo se agregan (no se editan)
+function DB-Insertar-Lote([string]$tabla, $lista) {
+    $filas = @()
+    foreach ($m in @($lista)) { $filas += ,@{ '@f' = (Recortar19 $m['fecha']); '@d' = (A-Json $m) } }
+    if ($tabla -eq "movimientos") { $sql = "INSERT INTO movimientos (fecha, datos) VALUES (@f, @d)" } else { $sql = "INSERT INTO actividad (fecha, datos) VALUES (@f, @d)" }
+    DB-Lote $sql $filas
+}
+function Leer-Lineas-Dir([string]$dir) {
+    $out = New-Object System.Collections.ArrayList
+    foreach ($a in @(Get-ChildItem -LiteralPath $dir -Filter "*.jsonl" -ErrorAction SilentlyContinue | Sort-Object Name)) {
         foreach ($linea in [System.IO.File]::ReadAllLines($a.FullName, $global:utf8)) {
             if ($linea.Trim() -eq "") { continue }
-            try {
-                $p = A-Hash ($global:ser.DeserializeObject($linea))
-                $ult[[int](A-Num $p['id'])] = $p
-            } catch {}
+            try { [void]$out.Add((A-Hash ($global:ser.DeserializeObject($linea)))) } catch {}
         }
+    }
+    return ,$out
+}
+function Leer-Lista-Legacy([string]$ruta) {
+    $out = New-Object System.Collections.ArrayList
+    $l = Leer-Json $ruta
+    $lista = Pv $l 'lista'
+    if ($lista -is [System.Collections.IEnumerable]) { foreach ($x in $lista) { [void]$out.Add($x) } }
+    return ,$out
+}
+function Guardar-LineaPedido($p) { DB-Pedidos-Lote @($p) }
+function Cargar-Pedidos {
+    $global:pedidos = @{}; $global:porDia = @{}; $global:porCid = @{}; $global:pendientes = @{}; $global:vendTotal = @{}; $global:ultimoId = 0
+    $ult = @{}
+    $lista = DB-Leer-Hashes "SELECT datos FROM pedidos ORDER BY id"
+    if ($lista.Count -eq 0) {
+        foreach ($p in (Leer-Lineas-Dir $global:pedidosDir)) { $ult[[int](A-Num $p['id'])] = $p }
+        if ($ult.Count -gt 0) {
+            try { DB-Pedidos-Lote @($ult.Values); Write-Host (" Pedidos importados a la base: {0}" -f $ult.Count) } catch { Write-Host (" Error importando pedidos: " + $_.Exception.Message) }
+        }
+    } else {
+        foreach ($p in $lista) { $ult[[int](A-Num $p['id'])] = $p }
     }
     foreach ($id in @($ult.Keys | Sort-Object)) {
         $p = $ult[$id]
+        if ([string]$p['vendedorId'] -eq "admin") { $p['vendedor'] = "Administradora" }
         Indexar-Pedido $p
         if ([string]$p['estado'] -eq "aprobado") { Sumar-Vendido $p }
     }
+}
+function Cargar-Movimientos {
+    $global:movs = New-Object System.Collections.ArrayList
+    $global:movTotal = @{}
+    $lista = DB-Leer-Hashes "SELECT datos FROM movimientos ORDER BY id"
+    if ($lista.Count -eq 0) {
+        $viejos = Leer-Lineas-Dir $global:movDir
+        if ($viejos.Count -gt 0) {
+            try { DB-Insertar-Lote "movimientos" $viejos; Write-Host (" Movimientos importados a la base: {0}" -f $viejos.Count) } catch { Write-Host (" Error importando movimientos: " + $_.Exception.Message) }
+            $lista = $viejos
+        }
+    }
+    foreach ($m in $lista) { [void]$global:movs.Add($m); Sumar-Mov $m }
+}
+function Importar-Actividad-Legacy {
+    $existe = DB-Leer-Datos "SELECT datos FROM actividad LIMIT 1"
+    if ($existe.Count -eq 0) {
+        $viejos = Leer-Lineas-Dir $global:actDir
+        if ($viejos.Count -gt 0) { DB-Insertar-Lote "actividad" $viejos; Write-Host (" Actividad importada a la base: {0}" -f $viejos.Count) }
+    }
+}
+function Cargar-CierresVend {
+    $global:cierresVend = New-Object System.Collections.ArrayList
+    $global:cvGuardadas = @{}
+    $lista = DB-Leer-Hashes "SELECT datos FROM cierres_vendedor ORDER BY hora"
+    $okDB = $true
+    if ($lista.Count -eq 0) {
+        $lista = Leer-Lista-Legacy $global:cierresVendFile
+        if ($lista.Count -gt 0) { try { DB-CierresVend-Lote $lista } catch { $okDB = $false; Write-Host (" Error importando cierres: " + $_.Exception.Message) } }
+    }
+    foreach ($x in $lista) { [void]$global:cierresVend.Add($x); if ($okDB) { $global:cvGuardadas[[string]$x['id']] = $true } }
+}
+function Guardar-CierresVend {
+    $nuevos = @()
+    foreach ($x in @($global:cierresVend)) { if (-not $global:cvGuardadas.ContainsKey([string]$x['id'])) { $nuevos += ,$x } }
+    if ($nuevos.Count -eq 0) { return }
+    try { DB-CierresVend-Lote $nuevos; foreach ($x in $nuevos) { $global:cvGuardadas[[string]$x['id']] = $true } } catch { Write-Host (" Error guardando cierre: " + $_.Exception.Message) }
+}
+function Cargar-Aperturas {
+    $global:aperturas = New-Object System.Collections.ArrayList
+    $global:apGuardadas = @{}
+    $lista = DB-Leer-Hashes "SELECT datos FROM aperturas ORDER BY hora"
+    $okDB = $true
+    if ($lista.Count -eq 0) {
+        $lista = Leer-Lista-Legacy $global:aperturasFile
+        if ($lista.Count -gt 0) { try { DB-Aperturas-Lote $lista } catch { $okDB = $false; Write-Host (" Error importando aperturas: " + $_.Exception.Message) } }
+    }
+    foreach ($x in $lista) { [void]$global:aperturas.Add($x); if ($okDB) { $global:apGuardadas[[string]$x['id']] = $true } }
+}
+function Guardar-Aperturas {
+    $nuevas = @()
+    foreach ($x in @($global:aperturas)) { if (-not $global:apGuardadas.ContainsKey([string]$x['id'])) { $nuevas += ,$x } }
+    if ($nuevas.Count -eq 0) { return }
+    try { DB-Aperturas-Lote $nuevas; foreach ($x in $nuevas) { $global:apGuardadas[[string]$x['id']] = $true } } catch { Write-Host (" Error guardando apertura: " + $_.Exception.Message) }
+}
+function Cargar-Persistencia {
+    try { $ci = DB-Abrir; try { SQL-Exec $ci "CREATE INDEX IF NOT EXISTS idx_act_fecha ON actividad (fecha)"; SQL-Exec $ci "CREATE INDEX IF NOT EXISTS idx_mov_fecha ON movimientos (fecha)" } finally { $ci.Close(); $ci.Dispose() } } catch { Write-Host (" No pude crear indices: " + $_.Exception.Message) }
+    try { Cargar-Pedidos } catch { Write-Host (" Error cargando pedidos: " + $_.Exception.Message) }
+    try { Importar-Actividad-Legacy } catch { Write-Host (" Error importando actividad: " + $_.Exception.Message) }
+    try { Cargar-Movimientos } catch { Write-Host (" Error cargando movimientos: " + $_.Exception.Message) }
+    try { Cargar-CierresVend } catch { Write-Host (" Error cargando cierres: " + $_.Exception.Message) }
+    try { Cargar-Aperturas } catch { Write-Host (" Error cargando aperturas: " + $_.Exception.Message) }
+}
+function Leer-Actividad([string]$desde, [string]$hasta) {
+    $r = Rango-Txt $desde $hasta
+    $lista = DB-Leer-Hashes ("SELECT datos FROM actividad WHERE fecha >= '" + $r[0] + " 00:00:00' AND fecha <= '" + $r[1] + " 23:59:59' ORDER BY fecha DESC, id DESC LIMIT 500")
+    return (A-Lista @($lista))
 }
 function Sumar-Vendido($p) {
     foreach ($it in $p['items']) {
@@ -625,9 +883,9 @@ function Buscar-Metodo([string]$n) {
     foreach ($m in $global:config['metodos']) { if (([string]$m['nombre']).ToLower() -eq $b) { return $m } }
     return $null
 }
-function Crear-Pedido($vend, $body) {
+function Crear-Pedido($vend, $body, [bool]$aprobarYa = $false, $reemplaza = $null) {
     $cid = A-Texto (Pv $body 'cid')
-    if ($cid -ne "" -and $global:porCid.ContainsKey($cid)) { return @{ ok = $true; pedido = $global:porCid[$cid]; repetido = $true } }
+    if ($null -eq $reemplaza -and $cid -ne "" -and $global:porCid.ContainsKey($cid)) { return @{ ok = $true; pedido = $global:porCid[$cid]; repetido = $true } }
     $met = Buscar-Metodo (A-Texto (Pv $body 'metodo'))
     if ($null -eq $met) { return @{ ok = $false; error = "Metodo de pago no valido." } }
     $itemsIn = Pv $body 'items'
@@ -642,11 +900,15 @@ function Crear-Pedido($vend, $body) {
         $cants[$sku] = [double]$cants[$sku] + $cant
     }
     if ($orden.Count -eq 0) { return @{ ok = $false; error = "El pedido esta vacio." } }
+    $viejo = @{}
+    if ($null -ne $reemplaza) { foreach ($it in @($reemplaza['items'])) { $viejo[[string]$it['sku']] = [double](A-Num $it['cant']) } }
     foreach ($sku in $orden) {
         $p = $global:catIdx[$sku]
         if ($null -eq $p) { return @{ ok = $false; error = "El producto $sku ya no esta en el catalogo." } }
-        if ($null -ne $p['stock'] -and [double]$cants[$sku] -gt [double]$p['stock']) {
-            $quedan = [math]::Max(0, [double]$p['stock'])
+        $dispo = $null
+        if ($null -ne $p['stock']) { $dispo = [double]$p['stock']; if ($viejo.ContainsKey($sku)) { $dispo = $dispo + [double]$viejo[$sku] } }
+        if ($null -ne $dispo -and [double]$cants[$sku] -gt $dispo) {
+            $quedan = [math]::Max(0, $dispo)
             return @{ ok = $false; error = ("No alcanza el stock de {0}: quedan {1}." -f $p['nombre'], $quedan) }
         }
     }
@@ -676,19 +938,27 @@ function Crear-Pedido($vend, $body) {
     $nota = A-Texto (Pv $body 'nota'); if ($nota.Length -gt 200) { $nota = $nota.Substring(0, 200) }
     $cliente = A-Texto (Pv $body 'cliente'); if ($cliente.Length -gt 60) { $cliente = $cliente.Substring(0, 60) }
     $desglose = A-Texto (Pv $body 'desglose'); if ($desglose.Length -gt 160) { $desglose = $desglose.Substring(0, 160) }
-    $global:ultimoId = $global:ultimoId + 1
     $ahora = Get-Date
+    $idPed = 0; $cidPed = $cid; $vidPed = [string]$vend['id']; $vnomPed = [string]$vend['nombre']
+    $fechaPed = $ahora.ToString("yyyy-MM-dd HH:mm:ss", $global:ci); $diaPed = $ahora.ToString("yyyy-MM-dd", $global:ci)
+    if ($null -ne $reemplaza) { $idPed = [int](A-Num $reemplaza['id']); $cidPed = [string]$reemplaza['cid']; $vidPed = [string]$reemplaza['vendedorId']; $vnomPed = [string]$reemplaza['vendedor']; $fechaPed = [string]$reemplaza['fecha']; $diaPed = [string]$reemplaza['dia'] }
+    else { $global:ultimoId = $global:ultimoId + 1; $idPed = $global:ultimoId }
+    if ([string]$vidPed -eq "admin") { $vnomPed = "Administradora" }
+    $estadoPed = "pendiente"; if ($aprobarYa) { $estadoPed = "aprobado" }
     $ped = @{
-        id = $global:ultimoId; cid = $cid; vendedorId = [string]$vend['id']; vendedor = [string]$vend['nombre']
-        fecha = $ahora.ToString("yyyy-MM-dd HH:mm:ss", $global:ci); dia = $ahora.ToString("yyyy-MM-dd", $global:ci)
+        id = $idPed; cid = $cidPed; vendedorId = $vidPed; vendedor = $vnomPed
+        fecha = $fechaPed; dia = $diaPed
         metodo = [string]$met['nombre']; recargo = $recargo; moneda = $codigoM; tasa = $tasa; items = $itemsOut; total = (R2 $total); totalBase = (R2 ((R2 $total) * $tasa))
-        estado = "pendiente"; motivo = ""; aprobadoPor = ""; fechaAprobado = ""
+        estado = $estadoPed; motivo = ""; aprobadoPor = $(if ($aprobarYa) { $vnomPed } else { "" }); fechaAprobado = $(if ($aprobarYa) { $fechaPed } else { "" })
+        editado = $(if ($null -ne $reemplaza) { $ahora.ToString("yyyy-MM-dd HH:mm:ss", $global:ci) } else { "" }); editadoPor = $(if ($null -ne $reemplaza) { [string]$vend['nombre'] } else { "" })
         efectivo = $efectivo; recibido = $recibido; cambio = $cambio; desglose = $desglose; nota = $nota; cliente = $cliente
     }
+    if ($null -ne $reemplaza) { foreach ($it in @($reemplaza['items'])) { Mover-Stock ([string]$it['sku']) (-1.0 * [double](A-Num $it['cant'])) } }
     foreach ($sku in $orden) { Mover-Stock $sku ([double]$cants[$sku]) }
     Guardar-Stock
     Indexar-Pedido $ped
     Guardar-LineaPedido $ped
+    if ($aprobarYa) { Sumar-Vendido $ped }
     $global:verCat++
     Write-Host (" Pedido #{0} de {1}: {2} ({3})" -f $ped['id'], $ped['vendedor'], $ped['total'], $ped['metodo'])
     return @{ ok = $true; pedido = $ped }
@@ -733,7 +1003,7 @@ function A-Lista($coleccion) {
 }
 function Calcular-Resumen([string]$desde, [string]$hasta) {
     $dias = Dias-Rango $desde $hasta
-    $tot = 0.0; $n = 0
+    $tot = 0.0; $n = 0; $admN = 0; $admT = 0.0
     $pm = @{}; $pv = @{}; $pp = @{}
     foreach ($dia in $dias) {
         $lista = $global:porDia[$dia]
@@ -747,9 +1017,11 @@ function Calcular-Resumen([string]$desde, [string]$hasta) {
             $mn = [string]$p['metodo']
             if (-not $pm.ContainsKey($mn)) { $pm[$mn] = @{ metodo = $mn; moneda = [string]$p['moneda']; n = 0; total = 0.0; cobrado = 0.0 } }
             $x = $pm[$mn]; $x['n'] = [int]$x['n'] + 1; $x['total'] = [double]$x['total'] + $t; $x['cobrado'] = [double]$x['cobrado'] + $tc
+            if ([string]$p['vendedorId'] -eq "admin") { $admN = $admN + 1; $admT = $admT + $t } else {
             $vn = [string]$p['vendedor']
-            if (-not $pv.ContainsKey($vn)) { $pv[$vn] = @{ vendedor = $vn; n = 0; total = 0.0 } }
+            if (-not $pv.ContainsKey($vn)) { $pv[$vn] = @{ vendedor = $vn; vendedorId = [string]$p['vendedorId']; n = 0; total = 0.0 } }
             $x = $pv[$vn]; $x['n'] = [int]$x['n'] + 1; $x['total'] = [double]$x['total'] + $t
+            }
             foreach ($it in $p['items']) {
                 $sku = [string]$it['sku']
                 if (-not $pp.ContainsKey($sku)) { $pp[$sku] = @{ sku = $sku; nombre = [string]$it['nombre']; cant = 0.0; monto = 0.0 } }
@@ -762,7 +1034,7 @@ function Calcular-Resumen([string]$desde, [string]$hasta) {
     $porMet = A-Lista (@($pm.Values) | Sort-Object -Property @{ Expression = { [double]$_['total'] }; Descending = $true })
     $porVen = A-Lista (@($pv.Values) | Sort-Object -Property @{ Expression = { [double]$_['total'] }; Descending = $true })
     $porPro = A-Lista (@($pp.Values) | Sort-Object -Property @{ Expression = { [double]$_['monto'] }; Descending = $true })
-    return @{ ok = $true; monedaBase = [string]$global:config['moneda']; total = (R2 $tot); ventas = $n; pendN = $pendN; pendTotal = (R2 $pendT); porMetodo = $porMet; porVendedor = $porVen; porProducto = $porPro }
+    return @{ ok = $true; monedaBase = [string]$global:config['moneda']; total = (R2 $tot); ventas = $n; adminN = $admN; adminTotal = (R2 $admT); pendN = $pendN; pendTotal = (R2 $pendT); porMetodo = $porMet; porVendedor = $porVen; porProducto = $porPro }
 }
 function Calcular-Inventario {
     $hoy = (Get-Date).ToString("yyyy-MM-dd", $global:ci)
@@ -800,7 +1072,7 @@ function Cargar-Overrides {
         foreach ($k in @($o.Keys)) { $global:overrides[[string]$k] = $o[$k] }
     }
 }
-function Guardar-Overrides { Guardar-Json $global:productosFile @{ productos = $global:overrides } }
+function Guardar-Overrides { }
 
 # ------------------------------------------------------------------
 # Fotos de productos (una por producto, se asigna desde el panel)
@@ -832,21 +1104,6 @@ function Sumar-Mov($m) {
     $q = [double](A-Num $m['cant'])
     if ([string]$m['tipo'] -eq "entrada") { $x['ent'] = [double]$x['ent'] + $q } else { $x['mer'] = [double]$x['mer'] + $q }
 }
-function Cargar-Movimientos {
-    $global:movs = New-Object System.Collections.ArrayList
-    $global:movTotal = @{}
-    $archivos = @(Get-ChildItem -LiteralPath $global:movDir -Filter "*.jsonl" -ErrorAction SilentlyContinue | Sort-Object Name)
-    foreach ($a in $archivos) {
-        foreach ($linea in [System.IO.File]::ReadAllLines($a.FullName, $global:utf8)) {
-            if ($linea.Trim() -eq "") { continue }
-            try {
-                $m = A-Hash ($global:ser.DeserializeObject($linea))
-                [void]$global:movs.Add($m)
-                Sumar-Mov $m
-            } catch {}
-        }
-    }
-}
 function Registrar-Movimiento([string]$usuario, $b) {
     $sku = A-Texto (Pv $b 'sku')
     $tipo = (A-Texto (Pv $b 'tipo')).ToLower()
@@ -871,8 +1128,7 @@ function Registrar-Movimiento([string]$usuario, $b) {
     }
     [void]$global:movs.Add($m)
     Sumar-Mov $m
-    $ruta = Join-Path $global:movDir (([string]$m['dia']).Substring(0, 7) + ".jsonl")
-    [System.IO.File]::AppendAllText($ruta, ((A-Json $m) + "`n"), $global:utf8)
+    try { DB-Insertar-Lote "movimientos" @($m) } catch { Write-Host (" Error guardando movimiento: " + $_.Exception.Message) }
     $global:verCat++
     Write-Host (" {0} de {1}: {2} (por {3})" -f $tipo.ToUpper(), $p['nombre'], $cant, $usuario)
     Registrar-Actividad $usuario ("movimiento " + $tipo) ([string]$p['nombre'] + " x " + [string]$cant)
@@ -913,22 +1169,61 @@ function Cerrar-Dia([string]$usuario) {
 # Cierre de turno por vendedor: cuenta lo que el vendedor cobró desde su
 # ultimo cierre, y guarda lo que contó (billetes) y declaró (otros metodos)
 # ------------------------------------------------------------------
-function Cargar-CierresVend {
-    $global:cierresVend = New-Object System.Collections.ArrayList
-    $l = Leer-Json $global:cierresVendFile
-    $lista = Pv $l 'lista'
-    if ($lista -is [System.Collections.IEnumerable]) { foreach ($x in $lista) { [void]$global:cierresVend.Add($x) } }
+function Apertura-Vigente([string]$vid) {
+    $ult = ""
+    foreach ($c in $global:cierresVend) { if ([string]$c['vendedorId'] -eq $vid) { $h = [string]$c['hora']; if ([string]::CompareOrdinal($h, $ult) -gt 0) { $ult = $h } } }
+    $ap = $null
+    foreach ($a in $global:aperturas) {
+        if ([string]$a['vendedorId'] -ne $vid) { continue }
+        $h = [string]$a['hora']
+        if (([string]::CompareOrdinal($h, $ult) -gt 0) -and ($null -eq $ap -or [string]::CompareOrdinal($h, [string]$ap['hora']) -gt 0)) { $ap = $a }
+    }
+    return $ap
 }
-function Guardar-CierresVend { Guardar-Json $global:cierresVendFile @{ lista = $global:cierresVend } }
+function Abrir-Turno([string]$vid, [string]$vnombre, $body) {
+    if ($null -ne (Apertura-Vigente $vid)) { return @{ ok = $false; error = "Tu turno ya esta abierto." } }
+    $codBase = ([string]$global:config['moneda']).Trim().ToUpper()
+    $billetes = @{}; $efe = 0.0
+    $bd = Pv $body 'billetes'
+    if ($bd -is [System.Collections.IDictionary]) {
+        foreach ($k in @($bd.Keys)) {
+            $den = A-Num $k; $cnt = [math]::Max(0, [int](A-Num $bd[$k]))
+            if ($den -le 0 -or $cnt -le 0) { continue }
+            $billetes[[string]$k] = $cnt
+            $efe = $efe + ($den * $cnt)
+        }
+    }
+    $otras = @{}
+    $od = Pv $body 'otras'
+    if ($od -is [System.Collections.IDictionary]) {
+        foreach ($k in @($od.Keys)) {
+            $cod = ([string]$k).Trim().ToUpper(); $v = R2 (A-Num $od[$k])
+            if ($v -gt 0 -and $cod -ne $codBase -and $cod -ne "") { $otras[$cod] = $v }
+        }
+    }
+    $ap = @{ id = (Nuevo-Id); vendedorId = $vid; vendedor = $vnombre; hora = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss", $global:ci); efectivoBase = (R2 $efe); billetes = $billetes; otras = $otras }
+    [void]$global:aperturas.Add($ap)
+    Guardar-Aperturas
+    Registrar-Actividad $vnombre "abrio turno" ("efectivo inicial " + (R2 $efe) + " " + $codBase)
+    return @{ ok = $true; apertura = $ap }
+}
 function Turno-De([string]$vid) {
     $ult = $null
     foreach ($c in $global:cierresVend) { if ([string]$c['vendedorId'] -eq $vid) { $ult = $c } }
     $hoy = (Get-Date).ToString("yyyy-MM-dd", $global:ci)
     $inicio = $hoy + " 00:00:00"
     if ($null -ne $ult) { $inicio = [string]$ult['hora'] }
+    $ap = Apertura-Vigente $vid
+    $abierto = ($null -ne $ap)
+    $iniEfe = 0.0; $iniOtras = @{}
+    if ($abierto) {
+        $inicio = [string]$ap['hora']
+        $iniEfe = [double](A-Num $ap['efectivoBase'])
+        if ($ap['otras'] -is [System.Collections.IDictionary]) { foreach ($k in @($ap['otras'].Keys)) { $iniOtras[([string]$k).ToUpper()] = [double](A-Num $ap['otras'][$k]) } }
+    }
     $pend = 0
     foreach ($p in $global:pendientes.Values) { if ([string]$p['vendedorId'] -eq $vid) { $pend++ } }
-    $pm = @{}; $n = 0; $tot = 0.0
+    $pm = @{}; $n = 0
     $diaIni = $inicio.Substring(0, 10)
     foreach ($dia in (Dias-Rango $diaIni $hoy)) {
         $l = $global:porDia[$dia]
@@ -944,17 +1239,22 @@ function Turno-De([string]$vid) {
             $pm[$mn]['sistema'] = [double]$pm[$mn]['sistema'] + [double](A-Num $p['total'])
         }
     }
+    $codBase = ([string]$global:config['moneda']).Trim().ToUpper()
     $filas = New-Object System.Collections.ArrayList
     foreach ($m in $global:config['metodos']) {
         $mn = [string]$m['nombre']
+        $cod = ([string](Codigo-Metodo $m)).Trim().ToUpper()
         $s = 0.0; $k = 0
         if ($pm.ContainsKey($mn)) { $s = [double]$pm[$mn]['sistema']; $k = [int]$pm[$mn]['n'] }
-        [void]$filas.Add(@{ metodo = $mn; moneda = (Codigo-Metodo $m); efectivo = [bool]$m['efectivo']; n = $k; sistema = (R2 $s) })
+        $ini = 0.0
+        if ([bool]$m['efectivo']) { if ($cod -eq $codBase) { $ini = $iniEfe } elseif ($iniOtras.ContainsKey($cod)) { $ini = $iniOtras[$cod] } }
+        [void]$filas.Add(@{ metodo = $mn; moneda = $cod; efectivo = [bool]$m['efectivo']; n = $k; sistema = (R2 $s); inicial = (R2 $ini); esperado = (R2 ($s + $ini)) })
     }
-    return @{ inicio = $inicio; ventas = $n; pendientes = $pend; metodos = $filas }
+    return @{ inicio = $inicio; abierto = $abierto; efeInicial = (R2 $iniEfe); ventas = $n; pendientes = $pend; metodos = $filas }
 }
 function Cerrar-Turno([string]$vid, [string]$vnombre, $body) {
     $t = Turno-De $vid
+    if (-not [bool]$t['abierto']) { return @{ ok = $false; error = "Tu turno no esta abierto. Abre un turno antes de cerrarlo." } }
     if ([int]$t['pendientes'] -gt 0) { return @{ ok = $false; error = "Tienes pedidos pendientes por cobrar o aprobar. Espera a que la caja los revise antes de cerrar el turno." } }
     $codBase = ([string]$global:config['moneda']).Trim().ToUpper()
     $billetes = @{}; $totEfe = 0.0
@@ -971,13 +1271,16 @@ function Cerrar-Turno([string]$vid, [string]$vnombre, $body) {
     $filas = New-Object System.Collections.ArrayList
     foreach ($m in $t['metodos']) {
         $cod = ([string]$m['moneda']).Trim().ToUpper()
-        $sis = [double]$m['sistema']
-        $dec1 = 0.0
-        if ([bool]$m['efectivo'] -and $cod -eq $codBase) { $dec1 = R2 $totEfe }
-        elseif ($dec -is [System.Collections.IDictionary]) { $dec1 = R2 (A-Num $dec[[string]$m['metodo']]) }
-        [void]$filas.Add(@{ metodo = [string]$m['metodo']; moneda = $cod; efectivo = [bool]$m['efectivo']; sistema = (R2 $sis); declarado = (R2 $dec1); diferencia = (R2 ($dec1 - $sis)) })
+        $sis = [double]$m['sistema']; $esp = [double]$m['esperado']
+        $dec1 = $sis
+        if ([bool]$m['efectivo']) {
+            if ($cod -eq $codBase) { $dec1 = R2 $totEfe }
+            elseif ($dec -is [System.Collections.IDictionary]) { $dec1 = R2 (A-Num $dec[[string]$m['metodo']]) }
+            else { $dec1 = 0.0 }
+        }
+        [void]$filas.Add(@{ metodo = [string]$m['metodo']; moneda = $cod; efectivo = [bool]$m['efectivo']; sistema = (R2 $sis); inicial = (R2 ([double]$m['inicial'])); esperado = (R2 $esp); declarado = (R2 $dec1); diferencia = (R2 ($dec1 - $esp)) })
     }
-    $cierre = @{ id = (Nuevo-Id); vendedorId = $vid; vendedor = $vnombre; inicio = [string]$t['inicio']; hora = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss", $global:ci); ventas = [int]$t['ventas']; efectivoContado = (R2 $totEfe); billetes = $billetes; metodos = $filas }
+    $cierre = @{ id = (Nuevo-Id); vendedorId = $vid; vendedor = $vnombre; inicio = [string]$t['inicio']; hora = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss", $global:ci); ventas = [int]$t['ventas']; efeInicial = (R2 ([double]$t['efeInicial'])); efectivoContado = (R2 $totEfe); billetes = $billetes; metodos = $filas }
     [void]$global:cierresVend.Add($cierre)
     Guardar-CierresVend
     Write-Host (" Turno de {0} CERRADO: {1} ventas" -f $vnombre, $t['ventas'])
@@ -1325,6 +1628,122 @@ function Activar-Licencia([string]$clave) {
     $global:licCache = $null
     return @{ ok = $true; nombre = [string]$v['nombre']; vence = [string]$v['vence'] }
 }
+$global:conectorDir = "C:\ProgramData\ServidorPedidos\conector"
+$global:dbFile = Join-Path $global:datosDir "db.json"
+$global:dbCfg = $null
+function Copiar-Conector-Incluido {
+    $src = Join-Path $global:baseDir "conector"
+    if (-not (Test-Path -LiteralPath $src)) { return }
+    try {
+        if (-not (Test-Path -LiteralPath $global:conectorDir)) { New-Item -ItemType Directory -Path $global:conectorDir -Force | Out-Null }
+        foreach ($f in (Get-ChildItem -LiteralPath $src -Filter "*.dll")) {
+            $dst = Join-Path $global:conectorDir $f.Name
+            if (-not (Test-Path -LiteralPath $dst) -or (Get-Item -LiteralPath $dst).Length -ne $f.Length) { Copy-Item -LiteralPath $f.FullName -Destination $dst -Force }
+        }
+    } catch { Write-Host (" No pude copiar el conector incluido: " + $_.Exception.Message) }
+}
+function Cargar-DBCfg { $global:dbCfg = Leer-Json $global:dbFile }
+function Conector-Listo { return (Test-Path -LiteralPath (Join-Path $global:conectorDir "MySqlConnector.dll")) }
+$global:resolverConector = $false
+function Cargar-Conector {
+    if (-not (Conector-Listo)) { throw ("No encuentro MySqlConnector.dll en " + $global:conectorDir) }
+    if (-not $global:resolverConector) {
+        [System.AppDomain]::CurrentDomain.add_AssemblyResolve({
+            param($origen, $args2)
+            $nombre = (New-Object System.Reflection.AssemblyName $args2.Name).Name
+            $ruta = Join-Path $global:conectorDir ($nombre + ".dll")
+            if (Test-Path -LiteralPath $ruta) { return [System.Reflection.Assembly]::LoadFrom($ruta) }
+            return $null
+        })
+        $global:resolverConector = $true
+    }
+    $yaCargado = [System.AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.GetName().Name -eq "MySqlConnector" }
+    if ($null -eq $yaCargado) { Add-Type -Path (Join-Path $global:conectorDir "MySqlConnector.dll") }
+}
+function Cadena-BD([string]$usuario, [string]$clave, [string]$bd) {
+    $b = New-Object MySqlConnector.MySqlConnectionStringBuilder
+    $b.Server = "127.0.0.1"
+    $b.Port = [uint32]3306
+    $b.UserID = $usuario
+    $b.Password = $clave
+    $b.ConnectionTimeout = [uint32]5
+    if ($bd -ne "") { $b.Database = $bd }
+    return $b.ConnectionString
+}
+function SQL-Exec($con, [string]$sql) {
+    $cmd = $con.CreateCommand()
+    $cmd.CommandText = $sql
+    [void]$cmd.ExecuteNonQuery()
+    $cmd.Dispose()
+}
+function SQL-Texto([string]$t) { return $t.Replace("\", "\\").Replace("'", "''") }
+function Nombre-SQL-Ok([string]$n) { return ($n -match '^[A-Za-z0-9_]{1,32}$') }
+function Configurar-BD($b) {
+    $rootU = A-Texto (Pv $b 'adminUsuario')
+    $rootP = [string](Pv $b 'adminClave')
+    $bd = A-Texto (Pv $b 'bd')
+    $appU = A-Texto (Pv $b 'usuario')
+    $appP = [string](Pv $b 'clave')
+    if (-not (Nombre-SQL-Ok $bd) -or -not (Nombre-SQL-Ok $appU)) {
+        return @{ ok = $false; error = "El nombre de la base y del usuario solo pueden tener letras, numeros y guion bajo (maximo 32)." }
+    }
+    if ($appP.Length -lt 8) { return @{ ok = $false; error = "La contrasena del usuario de la aplicacion debe tener al menos 8 caracteres." } }
+    if (-not (Conector-Listo)) { return @{ ok = $false; error = ("Falta el conector: pon MySqlConnector.dll en " + $global:conectorDir) } }
+    try {
+        Cargar-Conector
+        $admin = New-Object MySqlConnector.MySqlConnection (Cadena-BD $rootU $rootP "")
+        $admin.Open()
+        SQL-Exec $admin ('CREATE DATABASE IF NOT EXISTS `' + $bd + '` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci')
+        $clavePS = SQL-Texto $appP
+        foreach ($h in @("localhost", "127.0.0.1")) {
+            SQL-Exec $admin ("CREATE USER IF NOT EXISTS '" + $appU + "'@'" + $h + "' IDENTIFIED BY '" + $clavePS + "'")
+            SQL-Exec $admin ("ALTER USER '" + $appU + "'@'" + $h + "' IDENTIFIED BY '" + $clavePS + "'")
+            SQL-Exec $admin ('GRANT ALL PRIVILEGES ON `' + $bd + '`.* TO ''' + $appU + '''@''' + $h + '''')
+        }
+        SQL-Exec $admin "FLUSH PRIVILEGES"
+        $admin.Close()
+        $admin.Dispose()
+
+        $app = New-Object MySqlConnector.MySqlConnection (Cadena-BD $appU $appP $bd)
+        $app.Open()
+        $tablas = @(
+            "CREATE TABLE IF NOT EXISTS pedidos (id INT PRIMARY KEY, cid VARCHAR(64) NOT NULL DEFAULT '', dia CHAR(10) NOT NULL DEFAULT '', vendedor_id VARCHAR(64) NOT NULL DEFAULT '', estado VARCHAR(20) NOT NULL DEFAULT '', datos LONGTEXT NOT NULL, INDEX idx_dia (dia), INDEX idx_cid (cid)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+            "CREATE TABLE IF NOT EXISTS aperturas (id VARCHAR(40) PRIMARY KEY, vendedor_id VARCHAR(64) NOT NULL DEFAULT '', hora CHAR(19) NOT NULL DEFAULT '', datos LONGTEXT NOT NULL, INDEX idx_hora (hora)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+            "CREATE TABLE IF NOT EXISTS cierres_vendedor (id VARCHAR(40) PRIMARY KEY, vendedor_id VARCHAR(64) NOT NULL DEFAULT '', hora CHAR(19) NOT NULL DEFAULT '', datos LONGTEXT NOT NULL, INDEX idx_hora (hora)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+            "CREATE TABLE IF NOT EXISTS actividad (id BIGINT AUTO_INCREMENT PRIMARY KEY, fecha CHAR(19) NOT NULL DEFAULT '', datos LONGTEXT NOT NULL, INDEX idx_fecha (fecha)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+            "CREATE TABLE IF NOT EXISTS movimientos (id BIGINT AUTO_INCREMENT PRIMARY KEY, fecha CHAR(19) NOT NULL DEFAULT '', datos LONGTEXT NOT NULL, INDEX idx_fecha (fecha)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+            "CREATE TABLE IF NOT EXISTS productos (sku VARCHAR(64) PRIMARY KEY, datos LONGTEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+        )
+        foreach ($t in $tablas) { SQL-Exec $app $t }
+        $app.Close()
+        $app.Dispose()
+
+        $cfg = @{ servidor = "127.0.0.1"; puerto = 3306; bd = $bd; usuario = $appU; clave = $appP }
+        Guardar-Json $global:dbFile $cfg
+        $global:dbCfg = $cfg
+        return @{ ok = $true; mensaje = ("Base '" + $bd + "', usuario '" + $appU + "' y tablas listas.") }
+    } catch {
+        return @{ ok = $false; error = ("No se pudo configurar MariaDB: " + $_.Exception.Message) }
+    }
+}
+function Estado-BD {
+    $r = @{ conector = (Conector-Listo); configurada = ($null -ne $global:dbCfg); bd = ""; usuario = ""; conectada = $false; error = "" }
+    if ($r['configurada']) {
+        $r['bd'] = [string]$global:dbCfg['bd']
+        $r['usuario'] = [string]$global:dbCfg['usuario']
+        if ($r['conector']) {
+            try {
+                Cargar-Conector
+                $c = New-Object MySqlConnector.MySqlConnection (Cadena-BD ([string]$global:dbCfg['usuario']) ([string]$global:dbCfg['clave']) ([string]$global:dbCfg['bd']))
+                $c.Open()
+                $c.Close()
+                $c.Dispose()
+                $r['conectada'] = $true
+            } catch { $r['error'] = $_.Exception.Message }
+        }
+    }
+    return $r
+}
 function Json-Licencia {
     $e = Estado-Licencia
     return @{ ok = $true; abierta = [bool]$e['abierta']; modo = [string]$e['modo']; dias = [int]$e['dias']; vence = [string]$e['vence']; idEquipo = [string]$e['idEquipo']; motivo = [string]$e['motivo']; nombre = [string]$e['nombre']; diasPrueba = [int]$global:diasPrueba }
@@ -1363,6 +1782,24 @@ function Calcular-Alertas {
     $sv = A-Lista (@($venc) | Sort-Object -Property @{ Expression = { [int]$_['dias'] } })
     return @{ stockBajo = $sb; vencen = $sv }
 }
+# Rango de fechas como texto yyyy-MM-dd (sin convertir a fecha): valida, pone hoy si falta y ordena
+function Rango-Txt([string]$desde, [string]$hasta) {
+    $d = [string]$desde; $h = [string]$hasta
+    if ($d -notmatch '^\d{4}-\d{2}-\d{2}$') { $d = Fecha-Hoy }
+    if ($h -notmatch '^\d{4}-\d{2}-\d{2}$') { $h = Fecha-Hoy }
+    if ([string]::CompareOrdinal($d, $h) -gt 0) { $t = $d; $d = $h; $h = $t }
+    return @($d, $h)
+}
+function Listar-Cierres([string]$desde, [string]$hasta) {
+    $r = Rango-Txt $desde $hasta
+    $out = New-Object System.Collections.ArrayList
+    foreach ($c in $global:cierresVend) {
+        $dia = ([string]$c['hora'])
+        if ($dia.Length -gt 10) { $dia = $dia.Substring(0, 10) }
+        if (([string]::CompareOrdinal($dia, $r[0]) -ge 0) -and ([string]::CompareOrdinal($dia, $r[1]) -le 0)) { [void]$out.Add($c) }
+    }
+    return (A-Lista (@($out) | Sort-Object -Property @{ Expression = { [string]$_['hora'] }; Descending = $true } | Select-Object -First 300))
+}
 function Calcular-Caja([string]$desde, [string]$hasta) {
     $filas = New-Object System.Collections.ArrayList
     foreach ($dia in (Dias-Rango $desde $hasta)) {
@@ -1371,6 +1808,7 @@ function Calcular-Caja([string]$desde, [string]$hasta) {
         if ($null -ne $lista) {
             foreach ($p in $lista) {
                 if ([string]$p['estado'] -ne "aprobado") { continue }
+                if ([string]$p['vendedorId'] -eq "admin") { continue }
                 $vn = [string]$p['vendedor']
                 if (-not $porV.ContainsKey($vn)) { $porV[$vn] = @{ ventas = 0; total = 0.0; metodos = @{}; diferencia = 0.0; cierres = 0 } }
                 $x = $porV[$vn]
@@ -1404,25 +1842,8 @@ function Registrar-Actividad([string]$quien, [string]$accion, [string]$detalle) 
         if (-not (Test-Path -LiteralPath $global:actDir)) { New-Item -ItemType Directory -Path $global:actDir -Force | Out-Null }
         $ahora = Get-Date
         $m = @{ fecha = $ahora.ToString("yyyy-MM-dd HH:mm:ss", $global:ci); dia = $ahora.ToString("yyyy-MM-dd", $global:ci); quien = $quien; accion = $accion; detalle = $detalle }
-        $ruta = Join-Path $global:actDir ($ahora.ToString("yyyy-MM", $global:ci) + ".jsonl")
-        [System.IO.File]::AppendAllText($ruta, ((A-Json $m) + "`n"), $global:utf8)
+        DB-Insertar-Lote "actividad" @($m)
     } catch {}
-}
-function Leer-Actividad([string]$desde, [string]$hasta) {
-    $ok = @{}
-    foreach ($d in (Dias-Rango $desde $hasta)) { $ok[$d] = $true }
-    $out = New-Object System.Collections.ArrayList
-    foreach ($a in @(Get-ChildItem -LiteralPath $global:actDir -Filter "*.jsonl" -ErrorAction SilentlyContinue | Sort-Object Name)) {
-        foreach ($linea in [System.IO.File]::ReadAllLines($a.FullName, $global:utf8)) {
-            if ($linea.Trim() -eq "") { continue }
-            try {
-                $m = A-Hash ($global:ser.DeserializeObject($linea))
-                if ($ok.ContainsKey([string]$m['dia'])) { [void]$out.Add($m) }
-            } catch {}
-        }
-    }
-    $ord = A-Lista (@($out) | Sort-Object -Property @{ Expression = { [string]$_['fecha'] }; Descending = $true } | Select-Object -First 500)
-    return $ord
 }
 
 function Atender($ctx) {
@@ -1480,7 +1901,9 @@ function Atender($ctx) {
     if ($ruta -eq "/api/estado") {
         $urls = New-Object System.Collections.ArrayList
         foreach ($i in $global:ips) { [void]$urls.Add("http://" + $i + ":" + $global:puerto + "/vendedor") }
-        Json $ctx @{ ok = $true; configurado = ($global:usuarios.Count -gt 0); local = [bool]$req.IsLocal; negocio = [string]$global:config['negocio']; urls = $urls; licencia = (Json-Licencia) }
+        $nomU = New-Object System.Collections.ArrayList
+        foreach ($u in $global:usuarios) { [void]$nomU.Add([string]$u['usuario']) }
+        Json $ctx @{ ok = $true; configurado = ($global:usuarios.Count -gt 0); usuarios = @($nomU); local = [bool]$req.IsLocal; negocio = [string]$global:config['negocio']; urls = $urls; licencia = (Json-Licencia) }
         return
     }
     if ($ruta -eq "/api/v/vendedores") {
@@ -1565,7 +1988,13 @@ function Atender($ctx) {
         }
         if ($ruta -eq "/api/v/pedido" -and $verbo -eq "POST") {
             $b = Leer-Cuerpo $ctx
+            if ($null -eq (Apertura-Vigente ([string]$s['id']))) { Json $ctx @{ ok = $false; turno = $false; error = "Abre tu turno antes de vender." }; return }
             Json $ctx (Crear-Pedido $vend $b)
+            return
+        }
+        if ($ruta -eq "/api/v/abrir-turno" -and $verbo -eq "POST") {
+            $b = Leer-Cuerpo $ctx
+            Json $ctx (Abrir-Turno ([string]$s['id']) ([string]$s['nombre']) $b)
             return
         }
         if ($ruta -eq "/api/v/mis-ventas") {
@@ -1585,7 +2014,7 @@ function Atender($ctx) {
             $ult = New-Object System.Collections.ArrayList
             foreach ($c in $global:cierresVend) { if ([string]$c['vendedorId'] -eq [string]$s['id']) { [void]$ult.Add($c) } }
             $ultimos = A-Lista (@($ult) | Select-Object -Last 5)
-            Json $ctx @{ ok = $true; inicio = $t['inicio']; ventas = $t['ventas']; pendientes = $t['pendientes']; metodos = $t['metodos']; monedaBase = [string]$global:config['moneda']; billetes = (Billetes-De ([string]$global:config['moneda'])); ultimos = $ultimos }
+            Json $ctx @{ ok = $true; abierto = $t['abierto']; efeInicial = $t['efeInicial']; inicio = $t['inicio']; ventas = $t['ventas']; pendientes = $t['pendientes']; metodos = $t['metodos']; monedaBase = [string]$global:config['moneda']; billetes = (Billetes-De ([string]$global:config['moneda'])); ultimos = $ultimos }
             return
         }
         if ($ruta -eq "/api/v/cierre-turno" -and $verbo -eq "POST") {
@@ -1601,7 +2030,8 @@ function Atender($ctx) {
             if ($null -ne $l) { foreach ($p in $l) { if ([string]$p['vendedorId'] -eq [string]$s['id']) { [void]$mios.Add($p); $vistos[[int](A-Num $p['id'])] = $true } } }
             foreach ($p in $global:pendientes.Values) { if ([string]$p['vendedorId'] -eq [string]$s['id'] -and -not $vistos.ContainsKey([int](A-Num $p['id']))) { [void]$mios.Add($p) } }
             $ord = A-Lista (@($mios) | Sort-Object -Property @{ Expression = { [int](A-Num $_['id']) }; Descending = $true })
-            Json $ctx @{ ok = $true; lista = $ord }
+            $tt = Turno-De ([string]$s['id'])
+            Json $ctx @{ ok = $true; lista = $ord; abierto = $tt['abierto']; resumen = $tt['metodos'] }
             return
         }
         if ($ruta -eq "/api/v/cancelar" -and $verbo -eq "POST") {
@@ -1689,6 +2119,36 @@ function Atender($ctx) {
             Json $ctx @{ ok = $true }
             return
         }
+        if ($ruta -eq "/api/a/pedido-admin" -and $verbo -eq "POST") {
+            $b = Leer-Cuerpo $ctx
+            $r = Crear-Pedido @{ id = "admin"; nombre = $quien } $b $true
+            if ($r['ok'] -eq $true -and -not [bool]$r['repetido']) { Registrar-Actividad $quien "armo pedido" ("pedido #" + $r['pedido']['id'] + " por " + $r['pedido']['total'] + " " + $r['pedido']['moneda']) }
+            Json $ctx $r
+            return
+        }
+        if ($ruta -eq "/api/a/editar-pedido" -and $verbo -eq "POST") {
+            $b = Leer-Cuerpo $ctx
+            $p = $global:pedidos[[int](A-Num (Pv $b 'id'))]
+            if ($null -eq $p) { Json $ctx @{ ok = $false; error = "Pedido no encontrado." }; return }
+            if ([string]$p['estado'] -ne "pendiente") { Json $ctx @{ ok = $false; error = "Ese pedido ya fue atendido; solo se editan los pendientes." }; return }
+            $r = Crear-Pedido @{ id = [string]$p['vendedorId']; nombre = $quien } $b $false $p
+            if ($r['ok'] -eq $true) { Registrar-Actividad $quien "edito pedido" ("pedido #" + $p['id'] + " de " + $p['vendedor']) }
+            Json $ctx $r
+            return
+        }
+        if ($ruta -eq "/api/a/ventas-vend") {
+            $vid = [string]$req.QueryString["vid"]
+            $dias = Dias-Rango ([string]$req.QueryString["desde"]) ([string]$req.QueryString["hasta"])
+            $lst = New-Object System.Collections.ArrayList
+            foreach ($d in $dias) { $l = $global:porDia[$d]; if ($null -eq $l) { continue }; foreach ($p in $l) { if ([string]$p['vendedorId'] -eq $vid) { [void]$lst.Add($p) } } }
+            $ordV = A-Lista (@($lst) | Sort-Object -Property @{ Expression = { [int](A-Num $_['id']) }; Descending = $true } | Select-Object -First 400)
+            Json $ctx @{ ok = $true; lista = $ordV }
+            return
+        }
+        if ($ruta -eq "/api/a/cierres-turno") {
+            Json $ctx @{ ok = $true; lista = (Listar-Cierres ([string]$req.QueryString["desde"]) ([string]$req.QueryString["hasta"])) }
+            return
+        }
         if ($ruta -eq "/api/a/caja") {
             Json $ctx @{ ok = $true; filas = (Calcular-Caja ([string]$req.QueryString["desde"]) ([string]$req.QueryString["hasta"])) }
             return
@@ -1750,7 +2210,9 @@ function Atender($ctx) {
             $venP = A-Texto (Pv $b 'vence')
             if ($venP -ne "" -and $venP -notmatch '^\d{4}-\d{2}-\d{2}$') { Json $ctx @{ ok = $false; error = "La fecha de vencimiento debe ser AAAA-MM-DD." }; return }
             $global:overrides[$skuP] = @{ nombre = $nomP; precio = $prP; compra = $comP; grupo = $grpP; medida = $medP; barras = $barP; descripcion = $desP; oculto = $ocuP; minimo = $minP; vence = $venP }
-            Guardar-Overrides
+            if ($null -ne $global:recsProd[$skuP]) {
+                try { $global:recsProd[$skuP]['ov'] = $global:overrides[$skuP]; DB-Guardar-Productos @($skuP) } catch { Json $ctx @{ ok = $false; error = ("No se pudo guardar en la base: " + $_.Exception.Message) }; return }
+            }
             Registrar-Actividad $quien "edito producto" ($skuP + " " + $nomP)
             $prod['nombre'] = $nomP
             $prod['precio'] = $prP
@@ -1795,20 +2257,26 @@ function Atender($ctx) {
             return
         }
         if ($ruta -eq "/api/a/inventario") {
+            $fotoSum = 0
+            foreach ($fv in $global:fotos.Values) { $fotoSum += [int]$fv }
+            $fp = [string]$global:verCat + "|" + [string]$fotoSum
             $ahora = [DateTime]::UtcNow
-            if ($null -eq $global:invCache -or ($ahora - $global:invCacheT).TotalSeconds -gt 2) {
+            if ($null -eq $global:invCache -or $global:invFp -ne $fp -or ($ahora - $global:invCacheT).TotalSeconds -gt 30) {
+                # Serializador propio (el de .NET falla con objetos de PowerShell). Se arma una sola vez y se guarda el texto
                 $obj = @{ ok = $true; info = $global:catInfo; productos = (Calcular-Inventario) }
-                $hash = (New-Object System.Security.Cryptography.SHA1Managed).ComputeHash($global:utf8.GetBytes((A-Json $obj)))
-                $obj['rev'] = [BitConverter]::ToString($hash)
-                $global:invCache = $obj
+                $cuerpo = A-Json $obj
+                $hash = (New-Object System.Security.Cryptography.SHA1Managed).ComputeHash($global:utf8.GetBytes($cuerpo))
+                $global:invRev = [BitConverter]::ToString($hash)
+                $global:invCache = '{"rev":"' + $global:invRev + '",' + $cuerpo.Substring(1)
+                $global:invFp = $fp
                 $global:invCacheT = $ahora
             }
             $cliente = [string]$req.QueryString["rev"]
-            if ($cliente -ne '' -and $cliente -eq [string]$global:invCache['rev']) {
-                Json $ctx @{ ok = $true; same = $true; rev = [string]$global:invCache['rev'] }
+            if ($cliente -ne '' -and $cliente -eq $global:invRev) {
+                Json $ctx @{ ok = $true; same = $true; rev = $global:invRev }
                 return
             }
-            Json $ctx $global:invCache
+            Enviar $ctx $global:invCache "application/json; charset=utf-8"
             return
         }
         if ($ruta -eq "/api/a/exportar") {
@@ -1832,6 +2300,22 @@ function Atender($ctx) {
                 return
             }
             Json $ctx @{ ok = $false; error = "Exportacion no valida." } 400
+            return
+        }
+        if ($ruta -eq "/api/a/db/estado") {
+            if ($null -eq $global:dbEstadoCache -or ((Get-Date) - $global:dbEstadoT).TotalSeconds -gt 20) {
+                $global:dbEstadoCache = Estado-BD
+                $global:dbEstadoT = Get-Date
+            }
+            Json $ctx $global:dbEstadoCache
+            return
+        }
+        if ($ruta -eq "/api/a/db/configurar" -and $verbo -eq "POST") {
+            $b = Leer-Cuerpo $ctx
+            $r = Configurar-BD $b
+            $global:dbEstadoCache = $null
+            if ($r['ok'] -eq $true) { Registrar-Actividad $quien "configuro MariaDB" ([string]$global:dbCfg['bd']) }
+            Json $ctx $r
             return
         }
         if ($ruta -eq "/api/a/config") {
@@ -1899,6 +2383,11 @@ function Atender($ctx) {
                 $global:verCat++
             }
             Json $ctx @{ ok = $true; config = (Vista-Config); info = $global:catInfo }
+            return
+        }
+        if ($ruta -eq "/api/a/elegir-excel" -and $verbo -eq "POST") {
+            $elegido = Elegir-Excel
+            if ($elegido -eq "") { Json $ctx @{ ok = $false; error = "No se eligio ningun archivo." } } else { Json $ctx @{ ok = $true; ruta = $elegido } }
             return
         }
         if ($ruta -eq "/api/a/excel/encabezados" -and $verbo -eq "POST") {
@@ -1999,6 +2488,7 @@ $global:htmlPanel = @'
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script>
+document.addEventListener('focusin',function(e){ var t=e.target; if(t&&t.tagName==='INPUT'&&t.type!=='password'&&t.getAttribute('autocomplete')!=='off'){ t.setAttribute('autocomplete','off'); t.setAttribute('name','c'+Math.random().toString(36).slice(2,9)); } },true);
 (function(){
   function modo(){ try{ return localStorage.getItem('tema')||'auto'; }catch(e){ return 'auto'; } }
   function aplicar(){
@@ -2142,8 +2632,18 @@ td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
 <div id="toast"></div>
 
 <script>
+document.addEventListener('focusin',function(e){ var t=e.target; if(t&&t.tagName==='INPUT'&&t.type!=='password'&&t.getAttribute('autocomplete')!=='off'){ t.setAttribute('autocomplete','off'); t.setAttribute('name','c'+Math.random().toString(36).slice(2,9)); } },true);
 (function(){
 'use strict';
+/* Comportamiento de aplicacion: sin seleccion de texto ni menu contextual (salvo en campos de escribir) */
+(function(){
+  var st=document.createElement('style');
+  st.textContent='html,body{-webkit-user-select:none;user-select:none}input,textarea,select,table,table *,.tw,.tw *{-webkit-user-select:text;user-select:text}';
+  document.head.appendChild(st);
+  function campo(t){ return !!(t && t.closest && t.closest('input,textarea,select,table,.tw')); }
+  document.addEventListener('contextmenu',function(e){ if(!campo(e.target)) e.preventDefault(); });
+  document.addEventListener('selectstart',function(e){ if(!campo(e.target)) e.preventDefault(); });
+})();
 function $(s,r){ return (r||document).querySelector(s); }
 function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];}); }
 function fmt(n){ return Number(n||0).toLocaleString('en-US',{maximumFractionDigits:2}); }
@@ -2179,6 +2679,7 @@ function beep(){
 }
 
 /* ============ acceso ============ */
+function opcUsuarios(j){ return (j.usuarios||[]).map(function(n){ return '<option value="'+esc(n)+'"'+(n===USER?' selected':'')+'>'+esc(n)+'</option>'; }).join(''); }
 function authView(){
   $('#app').classList.add('hide'); var a=$('#auth'); a.classList.remove('hide');
   fetch('/api/estado').then(function(r){return r.json();}).then(function(j){
@@ -2198,12 +2699,12 @@ function authView(){
       $('#ap2').addEventListener('keydown',function(e){ if(e.key==='Enter') $('#ago').click(); });
     } else {
       a.innerHTML='<h1>'+esc(j.negocio||'Caja')+'</h1><p>Entra con tu usuario y contraseña</p>'+nota+
-        '<label>Usuario</label><input id="au" autocomplete="username" value="'+esc(USER)+'"><label>Contraseña</label><input id="ap" type="password" autocomplete="current-password">'+
+        '<label>Usuario</label><select id="au">'+opcUsuarios(j)+'</select><label>Contraseña</label><input id="ap" type="password" autocomplete="current-password">'+
         '<button class="go pri" id="ago">Entrar</button><div id="aerr"></div><div style="margin-top:16px;text-align:center"><select class="temasel"></select></div>';
       __montarTema();
       $('#ago').onclick=function(){ postAuth('/api/login-admin',{usuario:$('#au').value,clave:$('#ap').value}); };
       $('#ap').addEventListener('keydown',function(e){ if(e.key==='Enter') $('#ago').click(); });
-      setTimeout(function(){ ($('#au').value?$('#ap'):$('#au')).focus(); },50);
+      setTimeout(function(){ $('#ap').focus(); },50);
     }
   }).catch(function(){ a.innerHTML='<h1>Sin conexión</h1><p>No se pudo hablar con el servidor.</p>'; });
 }
@@ -2253,7 +2754,7 @@ function entrar(){
   api('/api/a/config').then(function(j){ CFG=j; MON=j.config.moneda||''; $('#neg').textContent=j.config.negocio||'Caja'; });
   mostrar('caja');
   timers.forEach(clearInterval);
-  timers=[ setInterval(pollPend,3000), setInterval(function(){ if(tab==='inventario') cargarInv(); if(tab==='resumen') cargarRes(); },10000) ];
+  timers=[ setInterval(pollPend,3000), setInterval(function(){ if(tab==='inventario') cargarInv(); if(tab==='resumen' && !VVOPEN) cargarRes(); },10000) ];
 }
 Array.prototype.forEach.call(document.querySelectorAll('#top .tab'),function(b){ b.onclick=function(){ mostrar(b.getAttribute('data-t')); }; });
 function mostrar(t){
@@ -2291,17 +2792,17 @@ function vistaCaja(){
       if(p.cliente) extra+='<div class="s">Cliente: <b>'+esc(p.cliente)+'</b></div>';
       if(p.nota) extra+='<div class="s">Nota: '+esc(p.nota)+'</div>';
       if(p.recibido>0) extra+='<div class="s">Recibido: <b>'+fmt(p.recibido)+' '+esc(p.moneda||MON)+'</b> · Cambio: <b>'+fmt(p.cambio)+'</b>'+(p.desglose?' <span class="muted">('+esc(p.desglose)+')</span>':'')+'</div>';
-      h+='<div class="card ped"><div class="h"><span>#'+p.id+' · '+esc(p.fecha.slice(11,16))+' · '+esc(p.vendedor)+'</span><span class="pill '+metClass(p.metodo)+'">'+esc(p.metodo)+'</span></div>'+
+      h+='<div class="card ped"><div class="h"><span>#'+p.id+' · '+esc(p.fecha.slice(11,16))+' · '+esc(p.vendedor)+'</span><span class="pill '+metClass(p.metodo)+'">'+esc(p.metodo)+'</span>'+'</div>'+
          '<table>'+li+'</table>'+extra+'<div class="tt"><span>Total cobrado</span><span>'+fmt(p.total)+' '+esc(p.moneda||MON)+'</span></div>'+(p.tasa&&p.tasa!==1?'<div class="muted" style="margin:-6px 0 8px;text-align:right">≈ '+fmt(p.totalBase)+' '+esc(MON)+' (tasa '+fq(p.tasa)+')</div>':'')+
-         '<div class="acc"><button class="ok" data-ap="'+p.id+'">Aprobar y despachar</button><button class="bad" data-rz="'+p.id+'">Rechazar</button></div></div>';
+         '<div class="acc"><button class="ok" data-ap="'+p.id+'">Aprobar y despachar</button><button data-ed="'+p.id+'">Editar</button><button data-det="'+p.id+'">Ver</button><button class="bad" data-rz="'+p.id+'">Rechazar</button></div></div>';
     });
     h+='</div>';
   }
-  h+='<div class="bar" style="margin-top:20px"><h3 style="margin:0">Últimos de hoy</h3><span style="flex:1"></span><button class="pri" data-cd="1">Cerrar el día</button></div>';
+  h+='<div class="bar" style="margin-top:20px"><h3 style="margin:0">Últimos de hoy</h3><span style="flex:1"></span><button data-nuevo="1">Armar pedido</button> <button class="pri" data-cd="1">Cerrar el día</button></div>';
   if(!REC.length) h+='<div class="muted">Todavía nada.</div>';
   else {
     h+='<div class="tw"><table><tr><th>#</th><th>Hora</th><th>Vendedor</th><th>Método</th><th class="n">Total</th><th>Estado</th><th></th></tr>';
-    REC.forEach(function(p){ h+='<tr><td>'+p.id+'</td><td>'+esc(p.fecha.slice(11,16))+'</td><td>'+esc(p.vendedor)+'</td><td>'+esc(p.metodo)+'</td><td class="n">'+fmt(p.total)+' '+esc(p.moneda||MON)+'</td><td><span class="pill '+esc(p.estado)+'">'+esc(p.estado)+'</span>'+(p.motivo?' <span class="muted">'+esc(p.motivo)+'</span>':'')+'</td><td>'+(p.estado==='aprobado'?'<button data-pr="'+p.id+'">Ticket</button>':'')+'</td></tr>'; });
+    REC.forEach(function(p){ h+='<tr><td>'+p.id+'</td><td>'+esc(p.fecha.slice(11,16))+'</td><td>'+esc(p.vendedor)+'</td><td>'+esc(p.metodo)+'</td><td class="n">'+fmt(p.total)+' '+esc(p.moneda||MON)+'</td><td><span class="pill '+esc(p.estado)+'">'+esc(p.estado)+'</span>'+(p.motivo?' <span class="muted">'+esc(p.motivo)+'</span>':'')+'</td><td>'+(p.estado==='aprobado'?'<button data-pr="'+p.id+'">Ticket</button> ':'')+'<button data-det="'+p.id+'">Ver</button></td></tr>'; });
     h+='</table></div>';
   }
   if(CIE.length){
@@ -2323,6 +2824,9 @@ $('#v-caja').addEventListener('click',function(e){
     }).catch(function(er){ toast(er.message,'bd'); });
     return;
   }
+  if(b.getAttribute('data-nuevo')!==null){ abrirPedido(null,'nuevo'); return; }
+  if(b.getAttribute('data-ed')!==null){ var pe=null; PEND.forEach(function(x){ if(String(x.id)===b.getAttribute('data-ed')) pe=x; }); if(pe) abrirPedido(pe,'editar'); return; }
+  if(b.getAttribute('data-det')!==null){ var pd=null; PEND.concat(REC).forEach(function(x){ if(!pd && String(x.id)===b.getAttribute('data-det')) pd=x; }); if(pd) abrirPedido(pd,'ver'); return; }
   if(ap){ b.disabled=true; api('/api/a/aprobar',{id:parseInt(ap,10)}).then(function(j){ if(j.ok){ toast('Pedido #'+ap+' aprobado','okk'); } else { toast(j.error||'No se pudo aprobar','bd'); } pollPend(); }).catch(function(er){ toast(er.message,'bd'); b.disabled=false; }); }
   if(rz){ var m=prompt('Motivo del rechazo (opcional):'); if(m===null) return; b.disabled=true; api('/api/a/rechazar',{id:parseInt(rz,10),motivo:m}).then(function(j){ if(j.ok) toast('Pedido #'+rz+' rechazado. Stock devuelto.'); else toast(j.error||'Error','bd'); pollPend(); }).catch(function(er){ toast(er.message,'bd'); b.disabled=false; }); }
   if(pr){ var p=null; REC.forEach(function(x){ if(String(x.id)===pr) p=x; }); if(p) ticket(p); }
@@ -2338,6 +2842,135 @@ function ticket(p){
   setTimeout(function(){ try{ f.contentWindow.focus(); f.contentWindow.print(); }catch(e){} setTimeout(function(){ document.body.removeChild(f); },3000); },300);
 }
 
+/* ============ PEDIDOS (armar, editar, ver) ============ */
+var PM=null, VVLIST=[], VVOPEN=null;
+function metObj(n){ var r=null; ((CFG&&CFG.config&&CFG.config.metodos)||[]).forEach(function(m){ if(m.nombre===n) r=m; }); return r; }
+function tasaCod(cod){
+  var b=(CFG&&CFG.config&&CFG.config.moneda)||MON, t=1;
+  if(!cod || String(cod).toUpperCase()===String(b).toUpperCase()) return 1;
+  ((CFG&&CFG.config&&CFG.config.monedas)||[]).forEach(function(m){ if(String(m.codigo).toUpperCase()===String(cod).toUpperCase() && Number(m.tasa)>0) t=Number(m.tasa); });
+  return t;
+}
+function invLista(){ return api('/api/a/inventario').then(function(j){ if(j.ok){ INV=j; INVREV=j.rev||''; } return INV; }); }
+function abrirPedido(p,modo){
+  var mets=(CFG&&CFG.config&&CFG.config.metodos)||[];
+  PM={modo:modo, ped:p, items:{}, metodo:(p&&p.metodo)||(mets[0]&&mets[0].nombre)||'', recibido:(p&&p.recibido)||0, cliente:(p&&p.cliente)||'', nota:(p&&p.nota)||'', cid:'adm-'+Date.now()+'-'+Math.random().toString(36).slice(2,8)};
+  if(p && modo!=='nuevo'){ (p.items||[]).forEach(function(i){ PM.items[i.sku]={nombre:i.nombre, cant:Number(i.cant)||0, base:Number(i.precioBase)||0}; }); }
+  var m=$('#pmod');
+  if(!m){ m=document.createElement('div'); m.id='pmod'; m.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:40;display:flex;align-items:center;justify-content:center;padding:14px;overflow:auto'; document.body.appendChild(m); m.addEventListener('click',pmClick); }
+  m.classList.remove('hide');
+  pmRender();
+  if(modo!=='ver' && !INV) invLista().then(pmRender);
+}
+function pmCerrar(){ var m=$('#pmod'); if(m) m.classList.add('hide'); PM=null; }
+function pmLeer(){
+  if(!PM || !$('#pmod')) return;
+  document.querySelectorAll('[data-pmc]').forEach(function(inp){ var k=inp.getAttribute('data-pmc'); if(PM.items[k]) PM.items[k].cant=Math.max(0,parseFloat(String(inp.value).replace(',','.'))||0); });
+  if($('#pmmet')) PM.metodo=$('#pmmet').value;
+  if($('#pmrec')) PM.recibido=parseFloat(String($('#pmrec').value).replace(',','.'))||0;
+  if($('#pmcli')) PM.cliente=$('#pmcli').value;
+  if($('#pmnota')) PM.nota=$('#pmnota').value;
+}
+function pmRender(){
+  var m=$('#pmod'); if(!m||!PM) return;
+  var p=PM.ped, ver=(PM.modo==='ver');
+  var mets=(CFG&&CFG.config&&CFG.config.metodos)||[];
+  var mo=metObj(PM.metodo)||{}, mon=mo.moneda||MON, tasa=tasaCod(mo.moneda), rec=(Number(mo.recargo)||0)/100;
+  var filas='', tot=0;
+  Object.keys(PM.items).forEach(function(sku){
+    var it=PM.items[sku];
+    var pf=Math.round(it.base*(1+rec)/tasa*100)/100, sub=Math.round(pf*it.cant*100)/100; tot+=sub;
+    filas+='<tr><td>'+esc(it.nombre)+'<div class="muted" style="font-size:12px">'+esc(sku)+'</div></td><td class="n">'+(ver?fq(it.cant):'<input type="number" min="0" step="any" value="'+fq(it.cant)+'" data-pmc="'+esc(sku)+'" style="width:90px;text-align:right">')+'</td><td class="n">'+fmt(pf)+'</td><td class="n"><b>'+fmt(sub)+'</b></td>'+(ver?'':'<td><button data-pmx="'+esc(sku)+'">Quitar</button></td>')+'</tr>';
+  });
+  if(ver && p){ tot=p.total; mon=p.moneda||mon; }
+  var titulo=PM.modo==='nuevo'?'Armar pedido (a tu nombre)':(ver?'Pedido #'+(p?p.id:''):'Editar pedido #'+(p?p.id:''));
+  var h='<div class="card" style="width:min(760px,100%);max-height:92vh;overflow:auto;margin:auto">'+
+    '<div class="bar" style="justify-content:space-between"><h3 style="margin:0">'+esc(titulo)+'</h3><button data-pmx-cerrar="1">Cerrar</button></div>';
+  if(ver && p) h+='<div class="muted">'+esc(String(p.fecha))+' · Vendedor: <b>'+esc(p.vendedor)+'</b> · <span class="pill '+esc(p.estado)+'">'+esc(p.estado)+'</span>'+(p.aprobadoPor?' · por '+esc(p.aprobadoPor):'')+(p.motivo?' · '+esc(p.motivo):'')+(p.editado?' · editado '+esc(String(p.editado).slice(11,16))+' por '+esc(p.editadoPor):'')+'</div>';
+  if(!ver) h+='<div class="bar" style="margin-top:10px"><input id="pmq" placeholder="Buscar por nombre o código · Enter agrega · código cantidad" style="flex:1"></div><div id="pmres" style="margin-top:6px"></div>';
+  h+='<div class="tw" style="margin-top:8px"><table><tr><th>Producto</th><th class="n">Cant.</th><th class="n">Precio '+esc(mon)+'</th><th class="n">Subtotal</th>'+(ver?'':'<th></th>')+'</tr>'+(filas||'<tr><td colspan="5" class="muted">Sin productos</td></tr>')+'</table></div>';
+  h+='<div class="bar" style="margin-top:10px;flex-wrap:wrap"><label>Método <select id="pmmet"'+(ver?' disabled':'')+'>'+mets.map(function(x){ return '<option value="'+esc(x.nombre)+'"'+(x.nombre===PM.metodo?' selected':'')+'>'+esc(x.nombre)+'</option>'; }).join('')+'</select></label>'+
+    (mo.efectivo && !ver?'<label>Recibido <input id="pmrec" type="number" min="0" step="any" value="'+fq(PM.recibido||0)+'" style="width:120px;text-align:right"></label>':'')+
+    (ver && p && p.recibido>0?'<span>Recibido: <b>'+fmt(p.recibido)+'</b> · Cambio: <b>'+fmt(p.cambio)+'</b></span>':'')+'</div>';
+  h+='<div class="bar" style="margin-top:8px"><input id="pmcli" placeholder="Cliente (opcional)" value="'+esc(PM.cliente||'')+'"'+(ver?' disabled':'')+' style="flex:1"><input id="pmnota" placeholder="Nota (opcional)" value="'+esc(PM.nota||'')+'"'+(ver?' disabled':'')+' style="flex:1"></div>';
+  h+='<div class="bar" style="margin-top:10px;justify-content:space-between"><b>'+(ver?'Total':'Total (el servidor lo recalcula al guardar)')+'</b><b style="font-size:20px">'+fmt(tot)+' '+esc(mon)+'</b></div>';
+  if(!ver) h+='<div class="bar" style="justify-content:flex-end;margin-top:10px"><button data-pmx-cerrar="1">Cancelar</button><button class="pri" data-pmok="1">'+(PM.modo==='nuevo'?'Confirmar pedido (aprobado)':'Guardar cambios')+'</button></div>';
+  h+='</div>';
+  m.innerHTML=h;
+  var q=$('#pmq'); if(q){ q.oninput=function(){ pmBuscar(this.value); }; q.onkeydown=function(e){ if(e.key==='Enter'){ e.preventDefault(); pmAgregarTexto(this.value); } }; }
+  var sm=$('#pmmet'); if(sm) sm.onchange=function(){ pmLeer(); pmRender(); };
+}
+function pmResolver(t){
+  t=norm(t).trim(); if(!t||!INV) return null;
+  var exacto=INV.productos.filter(function(p){ return norm(p.sku)===t; });
+  if(exacto.length===1) return exacto[0];
+  var w=t.split(/\s+/);
+  var r=INV.productos.filter(function(p){ var h=norm(p.sku+' '+p.nombre); return w.every(function(x){ return h.indexOf(x)>=0; }); });
+  return r.length===1?r[0]:null;
+}
+function pmAgregarTexto(v){
+  if(!INV){ invLista().then(function(){ pmAgregarTexto(v); }); return; }
+  var s=String(v||'').trim(); if(!s) return;
+  var cant=1, pr=null, m=s.match(/^(\d+(?:[.,]\d+)?)\s*\*\s*(.*)$/);
+  if(m){ cant=parseFloat(m[1].replace(',','.'))||1; s=m[2].trim(); }
+  var mm=s.match(/^(.+?)\s+(\d+(?:[.,]\d+)?)$/), ml2=s.match(/^(\d+(?:[.,]\d+)?)\s+(.+)$/);
+  if(mm && pmResolver(mm[1])){ pr=pmResolver(mm[1]); cant=parseFloat(mm[2].replace(',','.'))||1; }
+  else if(ml2 && pmResolver(ml2[2])){ pr=pmResolver(ml2[2]); cant=parseFloat(ml2[1].replace(',','.'))||1; }
+  else pr=pmResolver(s);
+  if(!pr){ toast('No encontré "'+s+'"','warn'); return; }
+  pmLeer();
+  if(!PM.items[pr.sku]) PM.items[pr.sku]={nombre:pr.nombre, cant:0, base:Number(pr.precio)||0};
+  PM.items[pr.sku].cant=Math.round(((PM.items[pr.sku].cant||0)+cant)*100)/100;
+  pmRender();
+  var q=$('#pmq'); if(q){ q.value=''; q.focus(); }
+  var r=$('#pmres'); if(r) r.innerHTML='';
+}
+function pmBuscar(v){
+  var r=$('#pmres'); if(!r) return;
+  var q=norm(v); if(!q){ r.innerHTML=''; return; }
+  if(!INV){ invLista().then(function(){ pmBuscar(v); }); return; }
+  var h='', n=0;
+  INV.productos.forEach(function(p){ if(n<8 && norm(p.sku+' '+p.nombre).indexOf(q)>=0){ n++; h+='<button data-pmadd="'+esc(p.sku)+'" style="margin:2px">'+esc(p.nombre)+' · '+fmt(p.precio)+'</button> '; } });
+  r.innerHTML=h||'<span class="muted">Sin resultados</span>';
+}
+function pmClick(e){
+  if(e.target && e.target.id==='pmod'){ pmCerrar(); return; }
+  var t=e.target.closest?e.target.closest('button'):null; if(!t||!PM) return;
+  if(t.hasAttribute('data-pmx-cerrar')){ pmCerrar(); return; }
+  if(t.hasAttribute('data-pmx')){ pmLeer(); delete PM.items[t.getAttribute('data-pmx')]; pmRender(); return; }
+  if(t.hasAttribute('data-pmadd')){
+    pmLeer();
+    var sku=t.getAttribute('data-pmadd'), pr=prodPorSku(sku); if(!pr) return;
+    if(!PM.items[sku]) PM.items[sku]={nombre:pr.nombre, cant:0, base:Number(pr.precio)||0};
+    PM.items[sku].cant=(PM.items[sku].cant||0)+1;
+    pmRender(); return;
+  }
+  if(t.hasAttribute('data-pmok')){ pmGuardar(); return; }
+}
+function pmGuardar(){
+  pmLeer();
+  var items=[]; Object.keys(PM.items).forEach(function(sku){ if(PM.items[sku].cant>0) items.push({sku:sku, cant:PM.items[sku].cant}); });
+  if(!items.length){ toast('El pedido está vacío','warn'); return; }
+  var mo=metObj(PM.metodo)||{};
+  var body={metodo:PM.metodo, items:items, cliente:PM.cliente||'', nota:PM.nota||''};
+  if(mo.efectivo) body.recibido=PM.recibido||0;
+  var url='/api/a/editar-pedido';
+  if(PM.modo==='nuevo'){ url='/api/a/pedido-admin'; body.cid=PM.cid; } else { body.id=PM.ped.id; }
+  api(url,body).then(function(j){
+    if(!j.ok){ toast(j.error||'No se pudo guardar','bd'); return; }
+    toast(PM.modo==='nuevo'?'Pedido #'+j.pedido.id+' confirmado':'Pedido #'+PM.ped.id+' actualizado','okk');
+    pmCerrar(); cajaSig=''; pollPend(); if(tab==='resumen') vistaRes();
+  }).catch(function(e){ toast(e.message,'bd'); });
+}
+function verVentasVend(vid,nom){
+  VVOPEN={vid:vid,nom:nom};
+  api('/api/a/ventas-vend?vid='+encodeURIComponent(vid)+'&desde='+RDESDE+'&hasta='+RHASTA).then(function(j){
+    VVLIST=j.lista||[];
+    var rows=VVLIST.map(function(p){ return '<tr><td>'+p.id+'</td><td>'+esc(String(p.fecha).slice(11,16))+'</td><td>'+esc(p.metodo)+'</td><td class="n">'+fmt(p.total)+' '+esc(p.moneda||MON)+'</td><td><span class="pill '+esc(p.estado)+'">'+esc(p.estado)+'</span></td><td><button data-det="'+p.id+'">Ver</button></td></tr>'; }).join('');
+    $('#vvdet').innerHTML='<h3>Ventas de '+esc(nom)+' · '+esc(RDESDE)+(RHASTA!==RDESDE?' a '+esc(RHASTA):'')+'</h3><div class="tw" style="max-height:420px"><table><tr><th>#</th><th>Hora</th><th>Método</th><th class="n">Total</th><th>Estado</th><th></th></tr>'+(rows||'<tr><td colspan="6" class="muted">Sin ventas en el período</td></tr>')+'</table></div>';
+  }).catch(function(e){ toast(e.message,'bd'); });
+}
+
 /* ============ RESUMEN ============ */
 var RES=null, RDESDE='', RHASTA='', RPRE='hoy', RQ='';
 var RCAJA=[], RACT=[];
@@ -2349,7 +2982,9 @@ function rango(pre){
   if(pre==='mes'){ return [d.getFullYear()+'-'+pad(d.getMonth()+1)+'-01',h]; }
   return [RDESDE||h,RHASTA||h];
 }
+var CIERRES=[], CIEOPEN=null;
 function vistaRes(){
+  VVOPEN=null;
   if(!RDESDE){ var r=rango('hoy'); RDESDE=r[0]; RHASTA=r[1]; }
   var h='<div class="bar"><b>Período:</b>'+
     [['hoy','Hoy'],['ayer','Ayer'],['7','Últimos 7 días'],['mes','Este mes']].map(function(x){ return '<button data-pre="'+x[0]+'" class="'+(RPRE===x[0]?'pri':'')+'">'+x[1]+'</button>'; }).join('')+
@@ -2358,7 +2993,10 @@ function vistaRes(){
   $('#v-resumen').innerHTML=h; cargarRes();
 }
 $('#v-resumen').addEventListener('click',function(e){
+  var cr=e.target.closest('tr[data-cie]'); if(cr){ mostrarCierre(cr.getAttribute('data-cie')); return; }
   var b=e.target.closest('button'); if(!b) return;
+  if(b.getAttribute('data-vv')!==null){ verVentasVend(b.getAttribute('data-vv'),b.getAttribute('data-vn')); return; }
+  if(b.getAttribute('data-det')!==null){ var dp=null; VVLIST.forEach(function(x){ if(String(x.id)===b.getAttribute('data-det')) dp=x; }); if(dp) abrirPedido(dp,'ver'); return; }
   var pre=b.getAttribute('data-pre');
   if(pre){ RPRE=pre; var r=rango(pre); RDESDE=r[0]; RHASTA=r[1]; vistaRes(); }
   if(b.id==='rok'){ RPRE='x'; RDESDE=$('#rd').value; RHASTA=$('#rh').value; vistaRes(); }
@@ -2366,7 +3004,7 @@ $('#v-resumen').addEventListener('click',function(e){
 });
 function cargarRes(){
   var q='?desde='+RDESDE+'&hasta='+RHASTA;
-  Promise.all([api('/api/a/resumen'+q),api('/api/a/caja'+q),api('/api/a/actividad'+q)]).then(function(r){ if(r[0].ok){ RES=r[0]; RCAJA=r[1].filas||[]; RACT=r[2].lista||[]; pintarRes(); } }).catch(function(){});
+  Promise.all([api('/api/a/resumen'+q),api('/api/a/caja'+q),api('/api/a/actividad'+q).catch(function(){ return {lista:[]}; }),api('/api/a/cierres-turno'+q).catch(function(){ return {lista:[]}; })]).then(function(r){ if(r[0].ok){ RES=r[0]; RCAJA=r[1].filas||[]; RACT=r[2].lista||[]; CIERRES=r[3].lista||[]; pintarRes(); } }).catch(function(){});
 }
 function alertasHtml(){
   var a=(RES&&RES.alertas)||{stockBajo:[],vencen:[]};
@@ -2381,16 +3019,30 @@ function pintarRes(){
   var h=alertasHtml()+'<div class="kpis"><div class="card kpi main"><div class="l">Total vendido (aprobado)</div><div class="v">'+fmt(j.total)+' '+esc(MON)+'</div></div>'+
     '<div class="card kpi"><div class="l">Ventas aprobadas</div><div class="v">'+j.ventas+'</div></div>'+
     '<div class="card kpi"><div class="l">Pendientes por aprobar</div><div class="v">'+j.pendN+'</div><div class="muted">'+fmt(j.pendTotal)+' '+esc(MON)+'</div></div></div>';
+  if(j.adminN) h+='<p class="muted">Armados por la administradora (no cuentan como vendedor): '+j.adminN+' pedidos · '+fmt(j.adminTotal)+' '+esc(MON)+'</p>';
   h+='<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(360px,1fr))"><div><h3>Cuánto entró por método de pago</h3><div class="tw"><table><tr><th>Método</th><th class="n">Ventas</th><th class="n">Cobrado</th><th class="n">Equivale a '+esc(MON)+'</th></tr>'+
     (j.porMetodo.map(function(m){ var mo=m.moneda||MON; return '<tr><td>'+esc(m.metodo)+'</td><td class="n">'+m.n+'</td><td class="n"><b>'+fmt(m.cobrado!=null?m.cobrado:m.total)+' '+esc(mo)+'</b></td><td class="n">'+(mo!==MON?fmt(m.total)+' '+esc(MON):'—')+'</td></tr>'; }).join('')||'<tr><td colspan="4" class="muted">Sin ventas</td></tr>')+'</table></div></div>'+
-    '<div><h3>Por vendedor</h3><div class="tw"><table><tr><th>Vendedor</th><th class="n">Ventas</th><th class="n">Total</th></tr>'+
-    (j.porVendedor.map(function(m){ return '<tr><td>'+esc(m.vendedor)+'</td><td class="n">'+m.n+'</td><td class="n"><b>'+fmt(m.total)+'</b></td></tr>'; }).join('')||'<tr><td colspan="3" class="muted">Sin ventas</td></tr>')+'</table></div></div></div>';
+    '<div><h3>Por vendedor</h3><div class="tw"><table><tr><th>Vendedor</th><th class="n">Ventas</th><th class="n">Total</th><th></th></tr>'+
+    (j.porVendedor.map(function(m){ return '<tr><td>'+esc(m.vendedor)+'</td><td class="n">'+m.n+'</td><td class="n"><b>'+fmt(m.total)+'</b></td><td><button data-vv="'+esc(m.vendedorId||'')+'" data-vn="'+esc(m.vendedor)+'">Ver ventas</button></td></tr>'; }).join('')||'<tr><td colspan="4" class="muted">Sin ventas</td></tr>')+'</table></div></div></div>';
   h+='<h3>Caja por vendedor y día</h3><div class="tw"><table><tr><th>Día</th><th>Vendedor</th><th class="n">Ventas</th><th class="n">Total</th><th>Cobrado por método</th><th class="n">Cierres</th><th class="n">Diferencia</th></tr>'+
     (RCAJA.map(function(c){ return '<tr><td>'+esc(c.dia)+'</td><td>'+esc(c.vendedor)+'</td><td class="n">'+c.ventas+'</td><td class="n"><b>'+fmt(c.total)+'</b></td><td>'+c.metodos.map(function(m){ return esc(m.metodo)+': '+fmt(m.cobrado)+' '+esc(m.moneda||MON); }).join(' · ')+'</td><td class="n">'+c.cierres+'</td><td class="n" style="'+(c.diferencia<0?'color:var(--rfg)':'')+'">'+fmt(c.diferencia)+'</td></tr>'; }).join('')||'<tr><td colspan="7" class="muted">Sin ventas en el período</td></tr>')+'</table></div>';
+  h+='<h3>Cierres de turno</h3><p class="muted">Toca un cierre para ver el detalle.</p><div class="tw" style="max-height:360px"><table><tr><th>Fecha y hora</th><th>Vendedor</th><th class="n">Efectivo contado</th><th>Cuadre</th></tr>'+
+    (CIERRES.map(function(c){ var cuadra=(c.metodos||[]).every(function(m){ return Number(m.diferencia||0)===0; }); return '<tr data-cie="'+esc(c.id)+'" style="cursor:pointer"><td>'+esc(String(c.hora).slice(0,16))+'</td><td>'+esc(c.vendedor)+'</td><td class="n">'+fmt(c.efectivoContado)+'</td><td>'+(cuadra?'Cuadra':'Hay diferencia')+'</td></tr>'; }).join('')||'<tr><td colspan="4" class="muted">Sin cierres en este período</td></tr>')+'</table></div><div id="ciedet"></div>';
+  h+='<div id="vvdet"></div>';
   h+='<h3>Actividad</h3><div class="tw" style="max-height:360px"><table><tr><th>Fecha</th><th>Quién</th><th>Acción</th><th>Detalle</th></tr>'+
     (RACT.map(function(a){ return '<tr><td>'+esc(String(a.fecha).slice(0,16))+'</td><td>'+esc(a.quien)+'</td><td>'+esc(a.accion)+'</td><td>'+esc(a.detalle)+'</td></tr>'; }).join('')||'<tr><td colspan="4" class="muted">Sin actividad</td></tr>')+'</table></div>';
   h+='<h3>Vendido por producto</h3><div class="bar"><input id="rq" placeholder="Buscar producto..." value="'+esc(RQ)+'" style="width:280px"></div><div class="tw" style="max-height:520px"><table id="rtab"></table></div>';
-  b.innerHTML=h; $('#rq').addEventListener('input',function(){ RQ=this.value; pintarTabRes(); }); pintarTabRes();
+  b.innerHTML=h; $('#rq').addEventListener('input',function(){ RQ=this.value; pintarTabRes(); }); pintarTabRes(); pintarCierreDet();
+}
+function mostrarCierre(id){ CIEOPEN = (String(CIEOPEN)===String(id)) ? null : id; pintarCierreDet(); }
+function pintarCierreDet(){
+  var box=$('#ciedet'); if(!box) return;
+  var c=null; CIERRES.forEach(function(x){ if(String(x.id)===String(CIEOPEN)) c=x; });
+  if(!c){ box.innerHTML=''; return; }
+  var bil=c.billetes||{};
+  var bh=Object.keys(bil).map(function(k){ return '<div>'+esc(k)+' × '+esc(bil[k])+'</div>'; }).join('')||'<div class="muted">Sin billetes contados</div>';
+  var mh=(c.metodos||[]).map(function(m){ return '<tr><td>'+esc(m.metodo)+' '+esc(m.moneda||'')+'</td><td class="n">'+fmt(m.esperado)+'</td><td class="n">'+fmt(m.declarado)+'</td><td class="n">'+(Number(m.diferencia||0)===0?'Cuadra':fmt(m.diferencia))+'</td></tr>'; }).join('');
+  box.innerHTML='<div class="card" style="margin-top:10px"><h3>Cierre de '+esc(c.vendedor)+' · '+esc(String(c.hora).slice(0,16))+'</h3><p class="muted">Turno desde '+esc(String(c.inicio).slice(0,16))+' · Efectivo inicial: '+fmt(c.efeInicial)+' · Ventas: '+esc(c.ventas)+'</p><div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr))"><div><h3>Billetes contados</h3>'+bh+'</div><div><h3>Por método de pago</h3><div class="tw"><table><tr><th>Método</th><th class="n">Esperado</th><th class="n">Declarado</th><th class="n">Diferencia</th></tr>'+mh+'</table></div></div></div></div>';
 }
 function pintarTabRes(){
   var q=norm(RQ), h='<tr><th>SKU</th><th>Producto</th><th class="n">Cantidad vendida</th><th class="n">Monto</th></tr>', n=0;
@@ -2589,7 +3241,7 @@ function pintarAjustes(vend,usu,lic){
   var h='';
   h+='<div class="card sec"><h2>Excel del catálogo y stock</h2>'+
     (info.error?'<div class="errb">'+esc(info.error)+'</div>':(info.cargado?'<div class="muted" style="margin-bottom:6px">Leído: '+info.cantidad+' productos a las '+esc(info.hora)+'. Si cambias algo en el Excel (precio, nombre o cantidad) se actualiza solo.</div>':''))+
-    '<div class="f"><label>Ruta del archivo .xlsx</label><div style="display:flex;gap:8px"><input id="cx" value="'+esc(c.excelRuta)+'" placeholder="C:\\Catalogo\\catalogo.xlsx"><button id="cleer">Leer columnas</button></div></div>'+
+    '<div class="f"><label>Ruta del archivo .xlsx</label><div style="display:flex;gap:8px"><input id="cx" value="'+esc(c.excelRuta)+'" placeholder="C:\\Catalogo\\catalogo.xlsx"><button id="cpick">Elegir archivo…</button><button id="cleer">Leer columnas</button></div></div>'+
     '<div class="f"><label>Columna SKU / código</label><select id="cs">'+opts(m.sku,heads)+'</select></div>'+
     '<div class="f"><label>Columna Nombre</label><select id="cn">'+opts(m.nombre,heads)+'</select></div>'+
     '<div class="f"><label>Columna Precio</label><select id="cp">'+opts(m.precio,heads)+'</select></div>'+
@@ -2621,8 +3273,10 @@ function pintarAjustes(vend,usu,lic){
   h+='<div class="card sec"><h2>Usuarios de esta PC (panel)</h2><table><tr><th>Usuario</th><th></th></tr>'+
     usu.map(function(u){ return '<tr><td>'+esc(u.usuario)+'</td><td><button data-up="'+esc(u.usuario)+'">Cambiar contraseña</button> '+(usu.length>1&&u.usuario.toLowerCase()!==USER.toLowerCase()?'<button class="bad" data-ud="'+esc(u.usuario)+'">Borrar</button>':'')+'</td></tr>'; }).join('')+'</table>'+
     '<div class="bar" style="margin-top:12px"><input id="un" placeholder="Usuario nuevo"><input id="uc" type="password" placeholder="Contraseña"><button class="ok" id="uadd">Agregar usuario</button></div></div>';
+  h+='<div id="dbcard"></div>';
   h+=licCard(lic);
   $('#v-ajustes').innerHTML=h;
+  cargarDB();
 }
 function mrow(n,r,mon,efe){ return '<tr><td><input class="mn" value="'+esc(n||'')+'"></td><td class="n"><input class="mr" type="number" step="any" value="'+fq(r||0)+'" style="width:100px;text-align:right"></td><td><input class="mm" value="'+esc(mon||'')+'" placeholder="'+esc((CFG&&CFG.config&&CFG.config.moneda)||'')+'" style="width:90px"></td><td style="text-align:center"><input class="me" type="checkbox" '+(efe?'checked':'')+' style="width:20px;height:20px"></td><td><button class="mdel">Quitar</button></td></tr>'; }
 function crow(cod,tasa,bil){ return '<tr><td><input class="cc" value="'+esc(cod||'')+'" style="width:90px" placeholder="USD"></td><td class="n"><input class="ct" type="number" min="0" step="any" value="'+(tasa?fq(tasa):'')+'" style="width:110px;text-align:right"></td><td><input class="cb" value="'+esc(bil||'')+'" placeholder="100,50,20,10,5,1" style="width:100%"></td><td><button class="cdel">Quitar</button></td></tr>'; }
@@ -2630,6 +3284,20 @@ function licTexto(l){
   if(l.modo==='licencia') return 'Licencia activa'+(l.nombre?' · '+esc(l.nombre):'')+(l.vence?' · vence el '+esc(l.vence):' · sin vencimiento');
   if(l.modo==='prueba') return 'Versión de prueba: quedan <b>'+l.dias+'</b> '+(l.dias===1?'día':'días')+' (termina el '+esc(l.vence)+')';
   return '<span style="color:var(--rfg)">Vencida.</span> '+esc(l.motivo||'');
+}
+function dbCard(d){
+  var est=d.conectada?'<span style="color:#1e8e3e">Conectada a MariaDB</span>':(d.configurada?'<span style="color:var(--rfg)">Configurada pero no conecta: '+esc(d.error||'revisa que el servicio de MariaDB esté corriendo')+'</span>':'Sin configurar');
+  var falta=d.conector?'':' · <span style="color:var(--rfg)">Falta MySqlConnector.dll en C:\\ProgramData\\ServidorPedidos\\conector</span>';
+  return '<div class="card sec" id="dbcard"><h2>Base de datos (MariaDB)</h2><div class="f"><label>Estado</label><div>'+est+falta+'</div></div>'+
+    '<div class="f"><label>Usuario administrador de MariaDB</label><input id="dbau" value="root"></div>'+
+    '<div class="f"><label>Contraseña del administrador</label><input id="dbac" type="password" placeholder="Solo se usa para crear todo; no se guarda"></div>'+
+    '<div class="f"><label>Nombre de la base</label><input id="dbbd" value="'+esc(d.bd||'totodb')+'"></div>'+
+    '<div class="f"><label>Usuario de la aplicación</label><input id="dbu" value="'+esc(d.usuario||'totoapp')+'"></div>'+
+    '<div class="f"><label>Contraseña de la aplicación (mínimo 8)</label><input id="dbp" type="password"></div>'+
+    '<button class="pri" id="dbcrear">Crear base, usuario y tablas</button></div>';
+}
+function cargarDB(){
+  api('/api/a/db/estado').then(function(d){ var c=$('#dbcard'); if(c) c.outerHTML=dbCard(d); }).catch(function(er){ toast(er.message,'bd'); });
 }
 function licCard(l){
   return '<div class="card sec"><h2>Licencia</h2><div class="f"><label>Estado</label><div>'+licTexto(l)+'</div></div>'+
@@ -2640,6 +3308,11 @@ function licCard(l){
 $('#v-ajustes').addEventListener('click',function(e){
   var b=e.target.closest('button'); if(!b) return;
   var id=b.id;
+  if(id==='cpick'){
+    toast('Elige el archivo en la ventana que se abrió en la PC','okk');
+    api('/api/a/elegir-excel',{}).then(function(j){ if(j.ok){ $('#cx').value=j.ruta; toast('Archivo elegido. Ahora pulsa Leer columnas','okk'); } else toast(j.error||'No se eligió archivo','bd'); }).catch(function(er){ toast(er.message,'bd'); });
+    return;
+  }
   if(id==='cleer'){
     api('/api/a/excel/encabezados',{ruta:$('#cx').value}).then(function(j){
       if(!j.ok){ toast(j.error||'No se pudo leer','bd'); return; }
@@ -2664,6 +3337,13 @@ $('#v-ajustes').addEventListener('click',function(e){
     api('/api/a/config',{metodos:ms,monedas:mo,moneda:$('#cmon').value,billetesBase:$('#cbb').value,ocultarSinStock:$('#coc').checked,negocio:$('#cneg').value,pieTicket:$('#cpie').value}).then(function(j){
       if(!j.ok){ toast(j.error||'Error','bd'); return; } toast('Guardado','okk'); $('#neg').textContent=$('#cneg').value; vistaAjustes();
     }).catch(function(er){ toast(er.message,'bd'); });
+  }
+  if(id==='dbcrear'){
+    api('/api/a/db/configurar',{adminUsuario:$('#dbau').value, adminClave:$('#dbac').value, bd:$('#dbbd').value, usuario:$('#dbu').value, clave:$('#dbp').value}).then(function(j){
+      if(!j.ok){ toast(j.error||'No se pudo configurar','bd'); return; }
+      toast(j.mensaje||'Listo','okk'); $('#dbac').value=''; $('#dbp').value=''; cargarDB();
+    }).catch(function(er){ toast(er.message,'bd'); });
+    return;
   }
   if(id==='lact'){
     fetch('/api/licencia/activar',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({clave:$('#lkey').value})})
@@ -2698,6 +3378,7 @@ $global:htmlVendedor = @'
 <meta name="apple-mobile-web-app-title" content="Vendedor">
 <meta name="application-name" content="Vendedor">
 <script>
+document.addEventListener('focusin',function(e){ var t=e.target; if(t&&t.tagName==='INPUT'&&t.type!=='password'&&t.getAttribute('autocomplete')!=='off'){ t.setAttribute('autocomplete','off'); t.setAttribute('name','c'+Math.random().toString(36).slice(2,9)); } },true);
 (function(){
   function modo(){ try{ return localStorage.getItem('tema')||'auto'; }catch(e){ return 'auto'; } }
   function aplicar(){
@@ -2905,6 +3586,91 @@ td.n,th.n{text-align:right}
   #toast{bottom:24px}
   .pgrid{grid-template-columns:repeat(auto-fill,minmax(165px,1fr))}
 }
+/* ===== capa moderna (v18) ===== */
+html,body{background:radial-gradient(1200px 600px at 10% -10%,rgba(47,124,246,.16),transparent 60%),radial-gradient(900px 500px at 110% 0%,rgba(34,197,94,.08),transparent 60%),var(--bg);background-attachment:fixed}
+[data-theme=light] html,[data-theme=light] body{background:radial-gradient(1200px 600px at 10% -10%,rgba(37,99,235,.10),transparent 60%),var(--bg)}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-thumb{background:var(--bd);border-radius:10px;border:2px solid transparent;background-clip:padding-box}
+::-webkit-scrollbar-track{background:transparent}
+button{transition:transform .08s ease,background .15s ease,box-shadow .15s ease,filter .15s ease;box-shadow:0 1px 0 rgba(255,255,255,.04) inset}
+button:hover:not(:disabled){background:color-mix(in srgb,var(--btn) 80%,var(--acc) 20%)}
+button:active:not(:disabled){transform:scale(.97)}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--acc);box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 25%,transparent)}
+input,select{transition:border-color .15s ease,box-shadow .15s ease}
+header.top{background:color-mix(in srgb,var(--panel) 82%,transparent);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-bottom:1px solid color-mix(in srgb,var(--bd) 70%,transparent);box-shadow:0 8px 24px -16px rgba(0,0,0,.5)}
+.brand{display:flex;align-items:center;gap:8px;font-size:19px;letter-spacing:-.01em}
+.brand::before{content:'';width:30px;height:30px;flex:none;border-radius:9px;background:linear-gradient(135deg,var(--acc),#7c3aed);box-shadow:0 6px 16px -6px var(--acc)}
+.onl{box-shadow:0 0 0 1px color-mix(in srgb,var(--gfg) 25%,transparent) inset}
+#dot{box-shadow:0 0 0 4px color-mix(in srgb,#22c55e 22%,transparent)}
+.acts button{background:transparent;border:1px solid var(--bd);font-weight:600}
+.acts button:hover:not(:disabled){background:var(--btn);border-color:var(--acc)}
+.card{background:linear-gradient(180deg,color-mix(in srgb,var(--card) 96%,#fff 4%),var(--card));border-radius:18px;box-shadow:0 14px 40px -24px rgba(0,0,0,.6),0 1px 0 rgba(255,255,255,.03) inset;padding:16px}
+.card h3{font-size:12px;letter-spacing:.08em}
+.chip{background:var(--card2);border:1px solid var(--bd);padding:8px 14px}
+.chip:hover{border-color:var(--acc)}
+.chip.on{background:linear-gradient(135deg,var(--acc),var(--acc2));color:#fff;border-color:transparent;box-shadow:0 8px 18px -10px var(--acc)}
+.srch input{background:var(--card2);border-color:var(--bd);padding-top:13px;padding-bottom:13px;font-size:15px}
+.pgrid{grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:14px}
+.pcard{background:linear-gradient(180deg,var(--card2),color-mix(in srgb,var(--card2) 88%,#000 12%));border-radius:16px;padding:10px 10px 12px;transition:transform .15s ease,border-color .15s ease,box-shadow .15s ease}
+.pcard:not(.agot):hover{transform:translateY(-2px);border-color:color-mix(in srgb,var(--acc) 60%,var(--bd));box-shadow:0 14px 26px -18px rgba(47,124,246,.7)}
+.pcard:not(.agot):active{transform:translateY(0) scale(.98)}
+.pimg{height:118px;border-radius:12px;background:#fff;box-shadow:0 1px 0 rgba(0,0,0,.06) inset}
+.pn{font-size:14px;font-weight:600;color:var(--fg);min-height:36px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.pr{font-size:16px;font-weight:800;color:var(--fg)}
+.addb{background:linear-gradient(135deg,var(--acc),var(--acc2));box-shadow:0 8px 16px -8px var(--acc);width:34px;height:34px;font-size:20px}
+.addb:hover:not(:disabled){background:linear-gradient(135deg,var(--acc2),var(--acc2))}
+.disp{font-size:11.5px}
+.li{border-bottom:1px dashed color-mix(in srgb,var(--bd) 80%,transparent);border-radius:10px;padding:10px 6px;margin:0 -6px;transition:background .15s ease}
+.li:hover{background:color-mix(in srgb,var(--card2) 70%,transparent)}
+.th{border-radius:12px;box-shadow:0 1px 0 rgba(0,0,0,.08)}
+.step button{background:var(--card2);border:1px solid var(--bd)}
+.step .qty{background:var(--card2)}
+.lt{font-size:15px;color:var(--fg)}
+.totl b{font-size:34px;letter-spacing:-.02em;background:linear-gradient(135deg,var(--fg),var(--acc));-webkit-background-clip:text;background-clip:text;color:transparent}
+.big{background:linear-gradient(135deg,var(--acc),var(--acc2));box-shadow:0 14px 26px -14px var(--acc);border-radius:14px;letter-spacing:.01em}
+.big:hover:not(:disabled){filter:brightness(1.06)}
+.okb{background:linear-gradient(135deg,var(--acc),var(--acc2))!important;box-shadow:0 10px 22px -12px var(--acc)}
+.tcobrar{font-size:34px;letter-spacing:-.02em}
+.vacio{padding:28px 10px;border:1px dashed var(--bd);border-radius:14px}
+#banner{border-radius:12px;margin:10px 12px 0;box-shadow:0 8px 20px -16px rgba(0,0,0,.5)}
+.err{background:var(--rbg);border-radius:10px;padding:8px 10px}
+@media (max-width:480px){.brand{max-width:none}.acts button{padding:7px 9px;font-size:14px}}
+
+.m-only{display:none}
+.lineM{display:contents}
+@media (max-width:899px){
+  .m-only{display:inline-flex}
+  header.top{display:grid;grid-template-columns:1fr auto;grid-template-rows:auto auto;gap:6px 10px;align-items:center;justify-content:stretch}
+  header.top .brand{grid-column:1;grid-row:1;max-width:none;font-size:18px;line-height:1.2;padding:0;white-space:normal}
+  .brand .pos{display:none}
+  .brand::before{display:none}
+  #negTop::after{content:' – Tomar Pedido';font-weight:700}
+  .lineM{grid-column:1;grid-row:2;display:flex;align-items:center;gap:8px;color:var(--mut)}
+  .onl{background:transparent;padding:0;color:var(--mut)}
+  .onl span:last-child{display:none}
+  #dot{width:10px;height:10px;box-shadow:none}
+  .who{max-width:none;font-weight:500;color:var(--mut);font-size:14px}
+  .who::before{content:'Vendedor: '}
+  #mref{width:34px;height:34px;padding:0;border-radius:50%;font-size:16px}
+  .acts{display:none!important}
+  .mobI{grid-column:2;grid-row:1 / span 2;display:flex;gap:8px;align-items:center}
+  .ibtn{width:42px;height:42px;padding:0;font-size:18px;border-radius:12px;display:inline-flex;align-items:center;justify-content:center;background:var(--btn)}
+  .ajb{width:auto;padding:0 12px;font-size:14px;font-weight:700;position:relative;white-space:nowrap}
+  .ajb.alerta::after{content:'';position:absolute;top:-3px;right:-3px;width:11px;height:11px;border-radius:50%;background:#ef4444;border:2px solid var(--panel)}
+  #split,#grupos,#recientes{display:none!important}
+  .srch .ico{display:none}
+  .srch input{padding-left:14px}
+  #cPedido .tkh span:first-child{font-size:0}
+  #cPedido .tkh span:first-child::after{content:'Pedido actual';font-size:15px;font-weight:700;color:var(--mut);text-transform:uppercase;letter-spacing:.06em}
+  #cPedido .tkh #tkn{display:none}
+  #cPedido .tkh{margin-bottom:4px}
+  #cPedido .vacio,#cPedido #items:empty+.totl{font-size:15px}
+  #cobroM h3,#misM h3{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--mut)}
+  #cobroM .tcobrar{font-size:17px;font-weight:700}
+  #cobroM .eq:empty{display:none}
+  #cartbar{box-shadow:0 -10px 24px -14px rgba(0,0,0,.6)}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style></head><body>
 <div id="login" class="hide">
   <h1 id="lneg">Vendedor</h1><p>Entra con tu usuario y tu PIN</p>
@@ -2918,18 +3684,20 @@ td.n,th.n{text-align:right}
 
 <div id="conectar" class="hide">
   <h1>Vendedor</h1>
-  <p>Conecta con la PC de la administradora. Escribe su IP, la que sale en la ventana del servidor (ej: 192.168.1.10:8080).</p>
-  <input id="cinp" placeholder="192.168.1.10:8080" autocomplete="off" inputmode="url">
+  <p>Conecta con la PC de la administradora. Escribe su IP, la que sale en la ventana del servidor (ej: 192.168.1.10:8081).</p>
+  <input id="cinp" placeholder="192.168.1.10:8081" autocomplete="off" inputmode="url">
   <button class="big" id="cbtn2">Conectar</button>
   <div class="err" id="cerr"></div>
 </div>
 
 <div id="main" class="hide">
   <header class="top">
-    <div class="brand">POS <span id="negTop">Vendedor</span></div>
-    <div class="onl"><span id="dot"></span><span>Turno abierto</span></div>
+    <div class="brand"><span class="pos">POS </span><span id="negTop">Vendedor</span></div>
+    <div class="lineM"><div class="onl"><span id="dot"></span><span id="tlab">Turno abierto</span></div>
     <div class="who" id="who"></div>
-    <div class="acts"><button id="vbtn" class="solo-pc" data-a="ventas" title="F4">Mis ventas</button><button class="solo-pc" data-a="turno" title="F7">Cierre de turno</button><button id="mas">Más</button><button id="salir" class="solo-pc">Salir</button></div>
+    <button id="mref" class="ibtn m-only" title="Actualizar">↻</button></div>
+    <div class="acts"><button id="vbtn" class="solo-pc" data-a="ventas" title="F4">Mis ventas</button><button class="solo-pc" data-a="turno" title="F7">Cierre de turno</button><button id="mas" class="solo-pc">Más</button><button id="salir" class="solo-pc">Salir</button></div>
+    <div class="mobI m-only"><button id="mtema" class="ibtn" title="Tema">🌙</button><button id="mavis" class="ibtn" title="Pedidos de hoy">🔔</button><button id="mset" class="ibtn ajb" title="Más opciones">⚙ Ajustes</button></div>
   </header>
   <div id="banner"></div>
   <div class="cols">
@@ -2947,7 +3715,7 @@ td.n,th.n{text-align:right}
     <div class="split" id="split" title="Arrastra para cambiar el ancho. Doble toque para restablecer"></div>
     <section class="colB">
       <div class="card cat" id="cBuscar">
-        <div class="srchrow"><div class="srch"><span class="ico">⌕</span><input id="q" placeholder="Código o nombre · Enter agrega · 3*código = 3 unidades · ↓ elegir" autocomplete="off"></div></div>
+        <div class="srchrow"><div class="srch"><span class="ico">⌕</span><input id="q" placeholder="Código o nombre · Enter agrega · código cantidad o cantidad código · ↓ elegir" autocomplete="off"></div></div>
         <div class="chips" id="grupos"></div>
         <div id="recientes" class="rec"></div>
         <div id="lista"></div>
@@ -2962,6 +3730,7 @@ td.n,th.n{text-align:right}
 <div id="toast"></div>
 
 <script>
+document.addEventListener('focusin',function(e){ var t=e.target; if(t&&t.tagName==='INPUT'&&t.type!=='password'&&t.getAttribute('autocomplete')!=='off'){ t.setAttribute('autocomplete','off'); t.setAttribute('name','c'+Math.random().toString(36).slice(2,9)); } },true);
 (function(){
 'use strict';
 var LS = window.localStorage;
@@ -3085,7 +3854,8 @@ function pollCat(){
     online=false;
   }).then(dot);
 }
-function dot(){ $('#dot').className = online?'':'off'; }
+function dot(){ $('#dot').className = online?'':'off'; pintarEstadoTurno(); }
+function pintarEstadoTurno(){ var l=$('#tlab'); if(l) l.textContent = (typeof RES_ABIERTO!=='undefined' && RES_ABIERTO===false) ? 'Turno cerrado' : 'Turno abierto'; }
 function saveCart(){ jset('v_cart',cart); }
 function saveCola(){ jset('v_cola',cola); }
 
@@ -3099,6 +3869,13 @@ function renderMets(){
   });
   el.innerHTML=h;
 }
+/* ---------------- movil: botones del encabezado ---------------- */
+if($('#mref')) $('#mref').onclick=function(){ if(typeof pollCat==='function') pollCat(); if(typeof pollMis==='function') pollMis(); };
+if($('#mavis')) $('#mavis').onclick=function(){ $('#mis').classList.remove('hide'); $('#fl').textContent='▴'; var c=$('#misM'); if(c&&c.scrollIntoView) c.scrollIntoView({behavior:'smooth',block:'start'}); };
+if($('#mset')) $('#mset').onclick=function(){ $('#mas').click(); };
+if($('#mtema')) $('#mtema').onclick=function(){ var osc=document.documentElement.getAttribute('data-theme')==='dark'; try{ localStorage.setItem('tema',osc?'claro':'oscuro'); }catch(e){} document.documentElement.setAttribute('data-theme',osc?'light':'dark'); };
+if(window.matchMedia('(max-width:899px)').matches && $('#q')) $('#q').placeholder='Nombre o SKU';
+
 /* ---------------- movil: cobro, billetes y envio dentro de la pantalla (sin ventana) ---------------- */
 var MOB=window.matchMedia('(max-width:899px)'), CM_OK=false;
 function montarCobroM(){
@@ -3110,11 +3887,10 @@ function montarCobroM(){
   box.innerHTML='<h3>Cobro</h3>'+
     '<select id="metsel" class="metsel"></select>'+
     '<div class="tcobrar" id="tcobrar"></div><div class="eq" id="eq"></div>'+
-    (efe?'<div class="rowf"><input id="recib" type="number" inputmode="decimal" step="any" placeholder="Monto recibido" value="'+esc(RECIB)+'"><button id="exacto" title="Monto exacto" style="font-size:15px">Exacto</button><button id="bill" title="Mostrar u ocultar el desglose de billetes" style="font-size:18px">💵</button></div>'+
-         '<div id="cambio"></div><div id="bpan" class="cnt'+(LS.getItem('v_bill_ver')==='0'?' hide':'')+'"></div>'
-       :'<div class="mut" style="margin-top:8px">Cobro sin efectivo: se cobra el total exacto.</div>')+
-    '<input id="cliente" class="mt" placeholder="Nombre del cliente (opcional)" autocomplete="off">'+
+    ((efe)?'<div class="rowf"><input id="recib" type="number" inputmode="decimal" step="any" placeholder="Monto recibido" value="'+esc(RECIB)+'"><button id="bill" title="Mostrar u ocultar el desglose de billetes" style="font-size:18px">💵</button></div>'+
+         '<div id="cambio"></div><div id="bpan" class="cnt'+(LS.getItem('v_bill_ver')==='1'?'':' hide')+'"></div>':'')+
     '<input id="nota" class="mt" placeholder="Nota para la caja (opcional)" autocomplete="off">'+
+    '<input id="cliente" class="mt" placeholder="Nombre del cliente (opcional)" autocomplete="off">'+
     '<button class="big mt" id="enviarM">Enviar pedido</button>';
   $('#cliente').value=cli; $('#nota').value=nota;
   CM_OK=true;
@@ -3179,6 +3955,7 @@ function marcarHil(){
 }
 function renderLista(){
   var raw=norm(parseQ($('#q').value).q).split(/\s+/).filter(Boolean);
+  if(window.matchMedia('(max-width:899px)').matches && !raw.length){ $('#lista').innerHTML=''; VIS=[]; HIL=-1; $('#recientes').classList.add('hide'); $('#grupos').innerHTML=''; return; }
   var vis=reci.filter(function(s){return IDX[s];}).slice(0,4);
   var rc=$('#recientes');
   rc.classList.toggle('hide', raw.length>0 || !vis.length);
@@ -3209,6 +3986,12 @@ $('#q').addEventListener('keydown',function(e){
   e.preventDefault();
   var pq=parseQ($('#q').value), v=pq.q, p=null;
   if(HIL>=0 && VIS[HIL]) p=IDX[VIS[HIL]];
+  else if(v && !IDX[v]){
+    var mq=v.match(/^(.+?)\s+(\d+(?:[.,]\d+)?)$/);
+    if(mq){ var pr1=resolverUno(mq[1].trim()); if(pr1){ p=pr1; pq={cant:parseFloat(mq[2].replace(',','.'))||1}; v=mq[1].trim(); } }
+    if(!p){ var ml=v.match(/^(\d+(?:[.,]\d+)?)\s+(.+)$/); if(ml){ var pr2=resolverUno(ml[2].trim()); if(pr2){ p=pr2; pq={cant:parseFloat(ml[1].replace(',','.'))||1}; v=ml[2].trim(); } } }
+  }
+  if(p){}
   else if(v){
     p=IDX[v]||null;
     if(!p){
@@ -3221,6 +4004,11 @@ $('#q').addEventListener('keydown',function(e){
   addItem(p.sku,pq.cant);
   $('#q').value=''; HIL=-1; renderLista(); toast('Agregado: '+p.nombre,'ok');
 });
+function resolverUno(t){
+  if(IDX[t]) return IDX[t];
+  var r=buscar(norm(t).split(/\s+/).filter(Boolean));
+  return r.length===1?r[0]:null;
+}
 function addItem(sku,d){
   var p=IDX[sku]; if(!p) return;
   var c=Math.round(((cart[sku]||0)+d)*100)/100;
@@ -3266,7 +4054,10 @@ function renderCobro(){
   var el=$('#tcobrar'); if(!el) return;
   var x=totales();
   el.innerHTML='Total a cobrar: <b>'+fmt(x.t)+' '+esc(codM())+'</b>';
-  $('#eq').textContent=x.t>0?equivalentes(x.t).join(' · '):'';
+  var aviso='';
+  if(codM()===MONEDA && (MONEDAS||[]).some(function(c){ return String(c.codigo).toUpperCase()===String(met().nombre).toUpperCase(); }))
+    aviso='<div class="mut" style="font-size:13px;color:#f5b041">Este método cobra en '+esc(MONEDA)+'. Para cobrar en '+esc(met().nombre)+' la administradora debe poner "Cobra en" = '+esc(met().nombre)+' en Ajustes.</div>';
+  $('#eq').innerHTML=(x.t>0?esc(equivalentes(x.t).join(' · ')):'')+aviso;
   if($('#cambio')) renderCambio();
 }
 function recibidoNum(){ var v=parseFloat(String(RECIB).replace(',','.')); return isNaN(v)?0:v; }
@@ -3375,12 +4166,12 @@ function toggleBilletes(){
   if(!(BILLETES[codM()]||[]).length){ toast('No hay billetes configurados para '+codM(),'warn'); return; }
   bc={}; renderBilletes(); p.classList.remove('hide');
 }
-function monedaCnt(){ return CMODO==='turno' ? ((TURNO&&TURNO.monedaBase)||MONEDA) : codM(); }
+function monedaCnt(){ return (CMODO==='turno'||CMODO==='apertura') ? ((TURNO&&TURNO.monedaBase)||MONEDA) : codM(); }
 function densOrden(){ return (BILLETES[monedaCnt()]||[]).slice().sort(function(a,b){return b-a;}); }
 function totalBilletes(){ var t=0; Object.keys(bc).forEach(function(k){ t+=parseFloat(k)*bc[k]; }); return r2(t); }
 function textoDesglose(){ var p=[]; densOrden().forEach(function(d){ if(bc[d]) p.push(bc[d]+'×'+fq(d)); }); return p.join(' + '); }
 function renderBilletes(){
-  var el=CMODO==='turno'?$('#tbil'):$('#bpan'); if(!el) return;
+  var el=(CMODO==='turno'||CMODO==='apertura')?$('#tbil'):$('#bpan'); if(!el) return;
   var dens=densOrden(), tot=totalBilletes();
   if(!dens.length){ el.innerHTML='<div class="muted">No hay billetes configurados para '+esc(monedaCnt())+'</div>'; return; }
   var h='<div class="bh"><b>Billetes · '+esc(monedaCnt())+'</b><span class="mut sm">+ / − por billete</span></div><div class="grid2">';
@@ -3394,7 +4185,8 @@ function renderBilletes(){
 }
 /* En el cobro, lo que cuentan los billetes pasa solo al campo "Dinero que entrega el cliente" */
 function alCambiarContador(){
-  if(CMODO==='turno'){ pintarDiferenciasTurno(); return; }
+  if(CMODO==='apertura') return;
+  if(CMODO==='turno'||CMODO==='apertura'){ if(CMODO==='turno') pintarDiferenciasTurno(); return; }
   var tot=totalBilletes();
   RECIB=tot>0?String(tot):'';
   desglose=tot>0?textoDesglose():'';
@@ -3473,6 +4265,7 @@ $('#sbox').addEventListener('click',function(e){
   if(t.getAttribute('data-dd')){ BORR=BORR.filter(function(x){ return x.id!==t.getAttribute('data-dd'); }); saveBorr(); abrirBorradores(); return; }
   if(t.id==='vbuscar'){ cargarVentas(); return; }
   if(t.id==='tguardar'){ guardarTurno(); return; }
+  if(t.id==='aguardar'){ guardarApertura(); return; }
 });
 $('#sbox').addEventListener('input',function(e){
   if(e.target.getAttribute && e.target.getAttribute('data-bn')!==null){ cambiarCuenta(e.target); return; }
@@ -3564,15 +4357,15 @@ function abrirTurno(){
 function pintarTurno(){
   var j=TURNO, base=j.monedaBase||MONEDA, ult=j.ultimos||[];
   CMODO='turno'; bc={};
-  var h='<h2>Cierre de turno</h2><div class="muted" style="margin-bottom:6px">Desde: '+esc(String(j.inicio).slice(0,16))+' · Ventas aprobadas: <b>'+j.ventas+'</b></div>';
+  var h='<h2>Cierre de turno</h2><div class="muted" style="margin-bottom:6px">Desde: '+esc(String(j.inicio).slice(0,16))+' · Ventas aprobadas: <b>'+j.ventas+'</b>'+(j.efeInicial?' · Efectivo inicial: <b>'+fmt(j.efeInicial)+' '+esc(base)+'</b>':'')+'</div>';
   if(j.pendientes>0) h+='<div class="warn">Tienes '+j.pendientes+' pedido(s) pendiente(s). No se puede cerrar el turno hasta que la caja los revise.</div>';
   h+='<div class="dos"><div><div id="tbil" class="cnt"></div></div><div><h3>Por método de pago</h3>'+
      '<div class="muted" style="font-size:13px;margin-bottom:6px">Escribe lo que declaras por cada método. El efectivo en '+esc(base)+' sale de los billetes.</div>';
-  h+='<table><tr><th>Método</th><th class="n">Sistema</th><th class="n">Declarado</th><th class="n">Dif.</th></tr>';
+  h+='<table><tr><th>Método</th><th class="n">Esperado</th><th class="n">Declarado</th><th class="n">Dif.</th></tr>';
   j.metodos.forEach(function(m,i){
-    var auto=isAutoEfe(m,base);
-    h+='<tr><td>'+esc(m.metodo)+' <span class="muted">'+esc(m.moneda)+'</span></td><td class="n">'+fmt(m.sistema)+'</td><td class="n">'+
-       (auto?'<span id="td-'+i+'">0</span>':'<input type="number" min="0" step="any" placeholder="0" data-td="'+i+'" style="width:100px;text-align:right">')+
+    var auto=isAutoEfe(m,base)||!m.efectivo;
+    h+='<tr><td>'+esc(m.metodo)+' <span class="muted">'+esc(m.moneda)+'</span></td><td class="n">'+fmt(m.esperado)+'</td><td class="n">'+
+       (auto?'<span id="td-'+i+'">'+(m.efectivo?'0':fmt(m.sistema))+'</span>':'<input type="number" min="0" step="any" placeholder="0" data-td="'+i+'" style="width:100px;text-align:right">')+
        '</td><td class="n" id="tdif-'+i+'">—</td></tr>';
   });
   h+='</table></div></div>';
@@ -3584,13 +4377,14 @@ function pintarTurno(){
 function isAutoEfe(m,base){ return !!m.efectivo && String(m.moneda).toUpperCase()===String(base).toUpperCase(); }
 function pintarDiferenciasTurno(){
   if(!TURNO) return;
-  var tot=totalBilletes();
+  var base=TURNO.monedaBase||MONEDA, tot=totalBilletes();
   var te=$('#tbtot'); if(te) te.textContent=fmt(tot);
   TURNO.metodos.forEach(function(m,i){
     var dec=0;
-    if(isAutoEfe(m,TURNO.monedaBase||MONEDA)){ dec=tot; var sp=$('#td-'+i); if(sp) sp.textContent=fmt(tot); }
+    if(isAutoEfe(m,base)){ dec=tot; var sp=$('#td-'+i); if(sp) sp.textContent=fmt(tot); }
+    else if(!m.efectivo){ dec=m.sistema; }
     else { var inp=document.querySelector('[data-td="'+i+'"]'); dec=inp?(parseFloat(String(inp.value).replace(',','.'))||0):0; }
-    var df=r2(dec-m.sistema), el=$('#tdif-'+i);
+    var df=r2(dec-m.esperado), el=$('#tdif-'+i);
     if(el) el.innerHTML=(df===0?'<span>0</span>':'<span class="'+(df<0?'neg':'pos')+'">'+fmt(df)+'</span>');
   });
 }
@@ -3600,6 +4394,7 @@ function guardarTurno(){
   var bil={}, dec={};
   Object.keys(bc).forEach(function(k){ if(bc[k]>0) bil[k]=bc[k]; });
   TURNO.metodos.forEach(function(m,i){
+    if(!m.efectivo){ dec[m.metodo]=m.sistema; return; }
     if(isAutoEfe(m,TURNO.monedaBase||MONEDA)) return;
     var inp=document.querySelector('[data-td="'+i+'"]');
     dec[m.metodo]=inp?(parseFloat(String(inp.value).replace(',','.'))||0):0;
@@ -3608,7 +4403,7 @@ function guardarTurno(){
   api('/api/v/cierre-turno',{method:'POST',body:{billetes:bil,declarado:dec}}).then(function(j){
     if(!j.ok){ toast(j.error||'No se pudo cerrar el turno','bad'); return; }
     var msg=j.cierre.metodos.map(function(m){ return m.metodo+': '+(m.diferencia===0?'cuadra':'dif. '+fmt(m.diferencia)); }).join(' · ');
-    TURNO=null; cerrarSheet(); toast('Turno cerrado · '+msg,'ok');
+    TURNO=null; cerrarSheet(); toast('Turno cerrado · '+msg,'ok'); setTimeout(pedirApertura,300);
   }).catch(function(e){ toast(e.message,'bad'); });
 }
 function restaurar(ped){
@@ -3621,6 +4416,7 @@ function flushCola(){
     if(!cola.length) return Promise.resolve();
     var ped=cola[0];
     return api('/api/v/pedido',{method:'POST',body:ped}).then(function(j){
+      if(j.turno===false){ RES_ABIERTO=false; pintarEstadoTurno(); renderBanner(); toast('Tu turno está cerrado. Abre turno para enviar los pedidos en cola.','warn'); if(!AP_SHOWN){ AP_SHOWN=true; pedirApertura(); } return; }
       cola.shift(); saveCola();
       if(j.ok){ toast('Pedido #'+j.pedido.id+' enviado a la administradora','ok'); }
       else { restaurar(ped); alert(j.error||'No se pudo enviar el pedido.\nLo que armaste volvió al pedido actual.'); }
@@ -3637,14 +4433,16 @@ function flushCola(){
 }
 function renderBanner(){
   var b=$('#banner');
-  if(cola.length){ b.style.display='block'; b.innerHTML='⏳ '+cola.length+(cola.length===1?' pedido en cola':' pedidos en cola')+' — se envían solos al volver la conexión <button id="breint">Reintentar</button>'; $('#breint').onclick=flushCola; }
+  if(cola.length){ var txt=(RES_ABIERTO===false)?' — guardados, abre tu turno para enviarlos':' — se envían solos al volver la conexión'; b.style.display='block'; b.innerHTML='⏳ '+cola.length+(cola.length===1?' pedido en cola':' pedidos en cola')+txt+' <button id="breint">Reintentar</button>'; $('#breint').onclick=function(){ AP_SHOWN=false; flushCola(); }; }
   else b.style.display='none';
 }
 
 /* ---------------- mis pedidos ---------------- */
 function pollMis(){
   return api('/api/v/mis-pedidos').then(function(j){
-    online=true; MIS=j.lista||[];
+    online=true; MIS=j.lista||[]; RESUMEN=j.resumen||[]; RES_ABIERTO=(j.abierto!==false);
+    if(RES_ABIERTO!==false) AP_SHOWN=false;
+    if(RES_ABIERTO===false && !AP_SHOWN && $('#sheet').classList.contains('hide')){ AP_SHOWN=true; pedirApertura(); }
     var nuevo={}; MIS.forEach(function(p){ nuevo[p.id]=p.estado; });
     if(ultEst){ MIS.forEach(function(p){
       if(ultEst[p.id]==='pendiente' && p.estado==='aprobado'){ toast('Pedido #'+p.id+' APROBADO ✓','ok'); notificar('Pedido #'+p.id+' aprobado','La administradora lo aprobó y despachó'); }
@@ -3657,7 +4455,8 @@ function renderMis(){
   var np=MIS.filter(function(p){return p.estado==='pendiente';}).length;
   var vb=$('#vbtn'); if(vb) vb.textContent='Mis ventas'+(np?' · '+np+' pend.':'');
   var mas=$('#mas'); if(mas) mas.classList.toggle('alerta', np>0 || cola.length>0);
-  var tm=$('#tmis'); if(tm) tm.textContent='Mis pedidos de hoy'+(np?' ('+np+' pendiente'+(np>1?'s':'')+')':'');
+  var ms=$('#mset'); if(ms) ms.classList.toggle('alerta', np>0 || cola.length>0);
+  var tm=$('#tmis'); if(tm) tm.innerHTML='<span>Mis pedidos de hoy'+(np?' ('+np+' pendiente'+(np>1?'s':'')+')':'')+'</span>'+resumenHoy();
   var mi=$('#mis'); if(!mi) return;
   var h='';
   cola.forEach(function(c){ h+='<div class="ped"><div class="h"><span>En cola (sin enviar)</span><span class="pill cola">cola</span></div><div class="s">'+esc(c.metodo)+' · '+c.items.length+' producto(s)</div></div>'; });
@@ -3684,7 +4483,7 @@ function anular(id){
 function normSrv(t){
   t=String(t||'').trim(); if(!t) return '';
   var m=t.match(/^(https?:\/\/)?([^\/:\s]+)(:\d+)?/i); if(!m) return '';
-  return (m[1]||'http://').toLowerCase()+m[2]+(m[3]||':8080');
+  return (m[1]||'http://').toLowerCase()+m[2]+(m[3]||':8081');
 }
 function showConectar(msg){
   $('#main').classList.add('hide'); $('#login').classList.add('hide'); $('#conectar').classList.remove('hide');
@@ -3779,6 +4578,49 @@ function abrirMas(){
 }
 $('#mas').onclick=abrirMas;
 
+/* ---------------- apertura de turno (al empezar el dia o despues de cerrar) ---------------- */
+var RESUMEN=[], RES_ABIERTO=true, AP_SHOWN=false;
+function pedirApertura(){
+  if(CMODO==='apertura' && !$('#sheet').classList.contains('hide')) return;
+  api('/api/v/turno').then(function(j){ TURNO=j; RES_ABIERTO=(j.abierto!==false); if(j.abierto) return; pintarApertura(); }).catch(function(e){ toast(e.message,'bad'); });
+}
+function pintarApertura(){
+  var j=TURNO, base=j.monedaBase||MONEDA, otras=[];
+  (j.metodos||[]).forEach(function(m){ if(m.efectivo && String(m.moneda).toUpperCase()!==String(base).toUpperCase() && otras.indexOf(m.moneda)<0) otras.push(m.moneda); });
+  CMODO='apertura'; bc={}; COBRO_OPEN=false; BACK=null;
+  var h='<h2>Abrir turno</h2><div class="muted" style="margin-bottom:8px">Antes de vender declara con cuánto efectivo empiezas: en '+esc(base)+', en otra moneda o mixto. Lo cobrado por transferencia u otros métodos no se declara.</div>'+
+    '<div class="dos"><div><div id="tbil" class="cnt"></div></div><div><h3>Otras monedas en efectivo</h3>';
+  if(!otras.length) h+='<div class="muted">No hay métodos en efectivo de otra moneda.</div>';
+  otras.forEach(function(c){ h+='<div class="mut" style="margin-top:6px">'+esc(c)+'</div><input type="number" min="0" step="any" placeholder="0" data-ao="'+esc(c)+'" style="width:100%;text-align:right">'; });
+  h+='</div></div><div class="row2"><button id="cancelc">Cerrar</button><button class="okb" id="aguardar">Abrir turno</button></div>';
+  $('#sbox').innerHTML=h; renderBilletes(); abrirSheet(true);
+}
+function guardarApertura(){
+  var bil={}, otras={};
+  Object.keys(bc).forEach(function(k){ if(bc[k]>0) bil[k]=bc[k]; });
+  document.querySelectorAll('[data-ao]').forEach(function(inp){ var v=parseFloat(String(inp.value).replace(',','.'))||0; if(v>0) otras[inp.getAttribute('data-ao')]=v; });
+  if(!Object.keys(bil).length && !Object.keys(otras).length && !confirm('Vas a abrir el turno con 0 de efectivo. ¿Continuar?')) return;
+  api('/api/v/abrir-turno',{method:'POST',body:{billetes:bil,otras:otras}}).then(function(j){
+    if(!j.ok){ toast(j.error||'No se pudo abrir el turno','bad'); return; }
+    TURNO=null; RES_ABIERTO=true; cerrarSheet(); toast('Turno abierto','ok'); pollMis(); flushCola();
+  }).catch(function(e){ toast(e.message,'bad'); });
+}
+function resumenHoy(){
+  if(RES_ABIERTO===false) return '<span style="display:block;font-weight:normal;font-size:13px;opacity:.8">Turno cerrado · abre tu turno para vender</span>';
+  var h='';
+  (RESUMEN||[]).forEach(function(m){ if(!m.sistema && !m.inicial) return; var v=m.efectivo?m.esperado:m.sistema; h+='<span style="display:block;font-weight:normal;font-size:13px;opacity:.85">'+esc(m.metodo)+': <b>'+fmt(v)+' '+esc(m.moneda||MONEDA)+'</b>'+(m.efectivo?' en caja':'')+'</span>'; });
+  return h;
+}
+/* Comportamiento de aplicacion: sin seleccion de texto ni menu contextual (salvo en campos de escribir) */
+(function(){
+  var st=document.createElement('style');
+  st.textContent='html,body{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}input,textarea,select,[contenteditable="true"],table,table *,.tw,.tw *{-webkit-user-select:text;user-select:text}';
+  document.head.appendChild(st);
+  function campo(t){ return !!(t && t.closest && t.closest('input,textarea,select,[contenteditable="true"],table,.tw')); }
+  document.addEventListener('contextmenu',function(e){ if(!campo(e.target)) e.preventDefault(); });
+  document.addEventListener('selectstart',function(e){ if(!campo(e.target)) e.preventDefault(); });
+})();
+
 /* ---------------- inicio ---------------- */
 var timers=[];
 function iniciar(){
@@ -3791,7 +4633,7 @@ function iniciar(){
   timers.forEach(clearInterval); timers=[
     setInterval(function(){ if(S.token) pollCat(); },4000),
     setInterval(function(){ if(S.token) pollMis(); },5000),
-    setInterval(function(){ if(S.token && cola.length) flushCola(); },5000)
+    setInterval(function(){ if(S.token && cola.length && RES_ABIERTO!==false) flushCola(); },5000)
   ];
 }
 /* Divisor entre ticket (izquierda) y catalogo (derecha): se arrastra y se recuerda en el telefono/PC */
@@ -3841,15 +4683,15 @@ if(NEEDS_SRV && !getBase()) showConectar(''); else if(S.token) iniciar(); else s
 Cargar-Config
 Cargar-Lista $global:vendFile $global:vendedores
 Cargar-Lista $global:usuFile $global:usuarios
+Copiar-Conector-Incluido
+Cargar-DBCfg
 Cargar-Stock
 Cargar-Sesiones
-Cargar-Pedidos
 Cargar-Cierres
-Cargar-CierresVend
 Cargar-Overrides
 Cargar-Fotos
-Cargar-Movimientos
-$null = Cargar-Catalogo
+Cargar-Persistencia
+$null = Cargar-Catalogo-BD
 try {
     $fi0 = Get-Item -LiteralPath ([string]$global:config['excelRuta']) -ErrorAction Stop
     if ($global:catInfo['cargado']) { $global:excelFirma = [string]$fi0.LastWriteTimeUtc.Ticks + "|" + [string]$fi0.Length }
@@ -3934,7 +4776,6 @@ $ultimaLimpieza = Get-Date
 while ($global:listener.IsListening) {
     try {
         if (-not $tarea.Wait(1500)) {
-            try { Vigilar-Excel } catch { Write-Host (" Error vigilando el Excel: " + $_.Exception.Message) }
             if (((Get-Date) - $ultimaLimpieza).TotalMinutes -gt 30) {
                 $ultimaLimpieza = Get-Date
                 $venc = @($global:sesiones.Keys | Where-Object { [long](A-Num $global:sesiones[$_]['exp']) -lt [DateTime]::Now.Ticks })

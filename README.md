@@ -21,7 +21,7 @@ Si hay más de un .zip en el repositorio, se usa `Proyecto-Completo.zip`.
 ## En la PC de la administradora
 
 1. Ejecuta `Instalador-Servidor-de-Pedidos.exe` (pide permisos de administrador una sola vez: abre el puerto
-   8080 y el Firewall). Windows puede avisar "editor desconocido" porque el instalador no está firmado:
+   8081 y el Firewall). Windows puede avisar "editor desconocido" porque el instalador no está firmado:
    pulsa *Más información → Ejecutar de todos modos*.
 2. Abre **Servidor de Pedidos** desde el icono del escritorio. Después ya no pide administrador.
 3. Se abre el panel en el navegador. Crea tu usuario, elige el Excel en Ajustes y crea los vendedores.
@@ -31,7 +31,7 @@ Si hay más de un .zip en el repositorio, se usa `Proyecto-Completo.zip`.
 ## En el teléfono del vendedor
 
 Instala `Vendedor.apk`. La primera vez pide la IP de la PC (la que muestra la ventana negra del servidor,
-ej. `192.168.1.10:8080`). El teléfono debe estar en el mismo WiFi. Después se entra con usuario y PIN.
+ej. `192.168.1.10:8081`). El teléfono debe estar en el mismo WiFi. Después se entra con usuario y PIN.
 El APK se firma siempre con la misma llave (`signing/debug.keystore`): cada versión se instala encima de la anterior.
 
 ## Licencia
